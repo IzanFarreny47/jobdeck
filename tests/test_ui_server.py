@@ -1,0 +1,701 @@
+"""Tests for ui/server.py - the optional local web UI (standard library only).
+
+The UI is a thin layer over the files the slash commands write, plus a launcher for
+`claude -p`. What these guard:
+
+  * the data endpoints read seen_jobs.json, the tracker CSV and the document folders
+    as the commands write them (missing files, 13-field legacy rows, CRLF, BOM);
+  * `/files` only serves cv/, cover_letters/, reports/ and documents/applications/
+    (traversal, absolute and Windows-style paths, other suffixes all 404);
+  * the profile editor only opens a fixed whitelist, keeps CRLF, and refuses to
+    overwrite a file that changed on disk (409);
+  * every request must carry a local Host; writes need X-AJS and a local Origin;
+  * run arguments are validated, and the prompt reaches claude through stdin, never argv;
+  * tracker and seen_jobs edits keep the file's header/quoting/line endings and are
+    refused while a Claude run is active or when the row no longer matches (409);
+  * compiling only accepts cv/*.tex and cover_letters/*.tex.
+
+The real server runs on 127.0.0.1 port 0 in a thread over a temporary data root and is
+driven with http.client. `claude`, `lualatex` and `xelatex` are never executed: the
+process-spawning calls are mocked.
+"""
+import http.client
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import quote
+
+SERVER = Path(__file__).resolve().parent.parent / "ui" / "server.py"
+_spec = importlib.util.spec_from_file_location("ajs_ui_server", SERVER)
+server = importlib.util.module_from_spec(_spec)
+sys.modules["ajs_ui_server"] = server
+_spec.loader.exec_module(server)
+
+HEADER = ("date,company,sector,role,role_type,channel,status,contact_person,fit_rating,notes,"
+          "cv_file,cover_letter_file,source,deadline")
+SID = "123e4567-e89b-12d3-a456-426614174000"
+AJS = {"X-AJS": "1"}
+
+
+class _Stub:
+    """Fake active run: its process is still running."""
+    active = True
+    finished = False
+    proc = types.SimpleNamespace(poll=lambda: None)
+
+
+def _make_root(root):
+    root = Path(root)
+    (root / "job_scraper").mkdir()
+    (root / "job_scraper" / "seen_jobs.json").write_text(json.dumps({"seen": {
+        "a": {"title": "Low", "company": "X", "first_seen": "2026-01-01", "rank_score": 40},
+        "b": {"title": "High", "company": "Y", "first_seen": "2026-01-02", "rank_score": 80},
+        "c": {"title": "Unranked new", "company": "Z", "first_seen": "2026-03-01", "status": "new"},
+        "d": {"title": "Unranked old", "company": "Z", "first_seen": "2026-02-01"},
+    }}), encoding="utf-8")
+    (root / "job_search_tracker.csv").write_text(
+        HEADER + "\n"
+        "2026-02-01,Acme,Tech,Data Analyst,x,web,applied,,high,,cv/main_acme.tex,cover_letters/cover_acme.tex,,2026-03-01\n"
+        "2026-02-02,Beta,Tech,Dev,x,web,rejected,,low,,,,\n", encoding="utf-8")  # second row has 13 fields
+    (root / "cv").mkdir()
+    (root / "cv" / "main_acme.tex").write_text("x", encoding="utf-8")
+    (root / "cv" / "main_acme.pdf").write_bytes(b"%PDF-1.4")
+    (root / "cover_letters").mkdir()
+    (root / "cover_letters" / "cover.cls").write_text("x", encoding="utf-8")
+    (root / "documents" / "applications" / "acme_data_analyst").mkdir(parents=True)
+    (root / "reports").mkdir()
+    (root / "reports" / "r.html").write_text("<p>hi</p>", encoding="utf-8")
+    (root / "CLAUDE.md").write_bytes(b"# T\r\n- **Name:** Jane Doe\r\n")
+    skills = root / ".claude" / "skills" / "job-application-assistant"
+    skills.mkdir(parents=True)
+    (skills / "01-candidate-profile.md").write_text("profile", encoding="utf-8")
+    (skills / "SKILL.md").write_text("not editable", encoding="utf-8")
+    (root / "secret.pdf").write_bytes(b"%PDF secret")
+
+
+class UIServerCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        _make_root(self.root)
+        self.srv = server.make_server(self.root, 0)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=5)
+        self._tmp.cleanup()
+
+    # ---- helpers
+    def request(self, method, path, body=None, headers=None, raw=None):
+        """(status, headers dict with lower-case keys, body bytes). JSON bodies get the UI's own headers
+        only when the caller passes them, so tests can omit X-AJS / Origin on purpose."""
+        h = dict(headers or {})
+        data = raw
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            h.setdefault("Content-Type", "application/json")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request(method, path, body=data, headers=h)
+            resp = conn.getresponse()
+            payload = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, payload
+        finally:
+            conn.close()
+
+    def get(self, path, headers=None):
+        return self.request("GET", path, headers=headers)
+
+    def get_json(self, path, headers=None):
+        status, _, body = self.get(path, headers)
+        return status, json.loads(body.decode("utf-8")) if body else None
+
+    def send(self, method, path, body, headers=AJS):
+        status, hdrs, payload = self.request(method, path, body=body, headers=headers)
+        return status, (json.loads(payload.decode("utf-8")) if payload else None)
+
+    def post(self, path, body, headers=AJS):
+        return self.send("POST", path, body, headers)
+
+    def put(self, path, body, headers=AJS):
+        return self.send("PUT", path, body, headers)
+
+    @staticmethod
+    def quote_path(path):
+        return path.replace("\\", "%5C")
+
+
+class DataEndpoints(UIServerCase):
+    def test_overview(self):
+        status, d = self.get_json("/api/overview")
+        self.assertEqual(status, 200)
+        self.assertEqual(d["jobs"]["total"], 4)
+        self.assertEqual(d["jobs"]["by_verdict"], {})
+        self.assertEqual(d["applications"], {"total": 2, "by_bucket": {"Active": 1, "Rejected/Closed": 1}})
+        self.assertEqual(d["documents"], {"cvs": 1, "cover_letters": 0})
+        self.assertEqual(d["profile_name"], "Jane Doe")
+
+    def test_jobs_sorted(self):
+        _, jobs = self.get_json("/api/jobs")
+        self.assertEqual([j["key"] for j in jobs], ["b", "a", "c", "d"])
+
+    def test_missing_data(self):
+        with tempfile.TemporaryDirectory() as empty:
+            srv = server.make_server(Path(empty), 0)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                def get(path):
+                    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=15)
+                    conn.request("GET", path)
+                    r = conn.getresponse()
+                    out = json.loads(r.read().decode("utf-8"))
+                    conn.close()
+                    return out
+                self.assertEqual(get("/api/jobs"), [])
+                self.assertEqual(get("/api/applications"), [])
+                self.assertEqual(get("/api/overview")["profile_name"], "")
+                self.assertFalse(get("/api/health")["profile_configured"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+    def test_applications(self):
+        _, apps = self.get_json("/api/applications")
+        acme, beta = apps
+        self.assertEqual(acme["bucket"], "Active")
+        self.assertEqual(acme["folder"], "documents/applications/acme_data_analyst")
+        self.assertEqual(acme["cv_pdf"], "cv/main_acme.pdf")
+        self.assertIsNone(acme["cover_pdf"])
+        self.assertEqual((beta["bucket"], beta["deadline"], beta["folder"]), ("Rejected/Closed", "", None))
+
+    def test_documents(self):
+        _, docs = self.get_json("/api/documents")
+        self.assertEqual({(d["kind"], d["name"]) for d in docs}, {("cv", "main_acme"), ("report", "r")})
+        cv = next(d for d in docs if d["kind"] == "cv")
+        self.assertEqual((cv["tex"], cv["pdf"]), ("cv/main_acme.tex", "cv/main_acme.pdf"))
+
+    def test_find_pdf_rejects_anchored(self):
+        for value in ["/x.pdf", "C:x.pdf", "\\\\x.pdf", "\\x.pdf", "C:/x.pdf"]:
+            with self.subTest(value=value):
+                self.assertIsNone(server.find_pdf(self.root, value))
+
+    def test_application_folder(self):
+        d = self.root / "documents" / "applications" / "acme_data_analyst"
+        (d / "notes.md").write_text("x", encoding="utf-8")
+        (d / "cv.pdf").write_bytes(b"%PDF")
+        (d / "image.png").write_bytes(b"x")
+        status, out = self.get_json("/api/application-folder?path=documents/applications/acme_data_analyst")
+        self.assertEqual(status, 200)
+        self.assertEqual(out, [{"name": "cv.pdf", "path": "documents/applications/acme_data_analyst/cv.pdf"},
+                               {"name": "notes.md", "path": "documents/applications/acme_data_analyst/notes.md"}])
+        for bad in ["documents/applications", "documents/applications/../..",
+                    "documents/applications/acme_data_analyst/..", "cv", "../documents/applications/x",
+                    "documents/applications/missing", "/etc", "documents/applications/a/b", "C:/Windows",
+                    "documents\\applications\\..\\.."]:
+            with self.subTest(path=bad):
+                path = "/api/application-folder?path=" + quote(bad, safe="")
+                status, d = self.get_json(path)
+                self.assertEqual((status, d["code"]), (404, "not_found"))
+
+
+class Health(UIServerCase):
+    def test_health_shape(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": "/opt/claude"}), \
+                mock.patch.object(server.shutil, "which", lambda name: "/x/" + name if name == "xelatex" else None):
+            status, h = self.get_json("/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual((h["claude"], h["claude_path"]), (True, "/opt/claude"))
+        self.assertEqual((h["lualatex"], h["xelatex"]), (False, True))
+        self.assertIs(h["profile_configured"], True)
+        self.assertRegex(h["python"], r"^\d+\.\d+\.\d+$")
+        self.assertEqual(h["allowed_tools"], server.ALLOWED_TOOLS)
+
+    def test_health_claude_missing(self):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_BIN"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(server.shutil, "which", lambda n: None):
+            _, h = self.get_json("/api/health")
+        self.assertEqual((h["claude"], h["claude_path"]), (False, None))
+
+    def test_profile_configured_placeholder(self):
+        self.assertTrue(server.profile_configured(self.root))
+        (self.root / "CLAUDE.md").write_text("- **Name:** [YOUR_NAME]\n", encoding="utf-8")
+        self.assertFalse(server.profile_configured(self.root))
+        self.assertEqual(server.profile_name(self.root), "")
+        (self.root / "CLAUDE.md").unlink()
+        self.assertFalse(server.profile_configured(self.root))
+
+    def test_resolve_claude_bin_env_and_shim_guard(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_BIN": "/custom/claude"}):
+            self.assertEqual(server.resolve_claude_bin(), "/custom/claude")
+        shim_dir = self.root / "npm"
+        exe = shim_dir / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"x")
+        shim = shim_dir / "claude.cmd"
+        shim.write_text("x", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_BIN"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(server.shutil, "which", lambda n: str(shim)):
+            expected = str(exe) if os.name == "nt" else str(shim)
+            self.assertEqual(server.resolve_claude_bin(), expected)
+
+
+class StaticAndFiles(UIServerCase):
+    def test_index_and_static(self):
+        status, h, body = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertEqual(h["content-security-policy"], "default-src 'self'; frame-src 'self'; img-src 'self' data:")
+        self.assertIn(b"i18n.js", body)
+        for name, ctype in (("i18n.js", "text/javascript; charset=utf-8"), ("app.js", "text/javascript; charset=utf-8"),
+                            ("style.css", "text/css; charset=utf-8")):
+            status, h, _ = self.get("/static/" + name)
+            self.assertEqual((status, h["content-type"]), (200, ctype), name)
+
+    def test_static_confined(self):
+        for path in ["/static/../server.py", "/static/%2e%2e/server.py", "/static/..%2fserver.py",
+                     "/static/missing.js", "/static/", "/static/%5C..%5Cserver.py"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path)[0], 404)
+
+    def test_security_headers_on_all_responses(self):
+        for path in ("/", "/static/app.js", "/api/overview", "/files/cv/main_acme.pdf", "/api/nope"):
+            _, h, _ = self.get(path)
+            self.assertEqual(h["x-content-type-options"], "nosniff", path)
+            self.assertEqual(h["referrer-policy"], "no-referrer", path)
+        self.assertEqual(self.get("/api/overview")[1]["cache-control"], "no-store")
+
+    def test_files_allowed(self):
+        status, h, _ = self.get("/files/cv/main_acme.pdf")
+        self.assertEqual((status, h["content-type"]), (200, "application/pdf"))
+        status, h, _ = self.get("/files/reports/r.html")
+        self.assertEqual((status, h["content-security-policy"]), (200, "sandbox allow-scripts"))
+        status, h, _ = self.get("/files/cv/main_acme.tex")
+        self.assertEqual((status, h["content-type"]), (200, "text/plain; charset=utf-8"))
+
+    def test_files_rejected(self):
+        for path in ["../CLAUDE.md", "%2e%2e/CLAUDE.md", "cv/../CLAUDE.md", "cv/%2e%2e/secret.pdf",
+                     "cv/..%2fsecret.pdf", "secret.pdf", "cv/cover.cls", "cover_letters/cover.cls",
+                     "job_scraper/seen_jobs.json", "cv/missing.pdf", "/etc/passwd", "C:/Windows/win.ini",
+                     "..%5CCLAUDE.md", "cv%5C..%5Csecret.pdf", "C:%5CWindows%5Cwin.ini", "%5Cetc%5Cpasswd",
+                     "cv/main_acme.pdf%00.txt"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.get("/files/" + path)[0], 404)
+
+    def test_files_absolute_path(self):
+        self.assertEqual(self.get("/files/" + (self.root / "secret.pdf").as_posix())[0], 404)
+        self.assertEqual(self.get("/files//" + (self.root / "cv" / "main_acme.pdf").as_posix())[0], 404)
+
+
+class Profile(UIServerCase):
+    def test_whitelist(self):
+        _, files = self.get_json("/api/profile-files")
+        self.assertEqual([f["id"] for f in files],
+                         ["CLAUDE.md", ".claude/skills/job-application-assistant/01-candidate-profile.md"])
+        self.assertEqual(self.get_json("/api/profile-file?id=secret.pdf")[0], 404)
+        self.assertEqual(self.get_json("/api/profile-file?id=..%2Fx.md")[0], 404)
+        self.assertEqual(self.put("/api/profile-file", {"id": "job_search_tracker.csv", "content": "x"})[0], 404)
+        sk = ".claude/skills/job-application-assistant/SKILL.md"
+        self.assertEqual(self.get_json("/api/profile-file?id=" + sk)[0], 404)
+
+    def test_put_preserves_crlf(self):
+        _, g = self.get_json("/api/profile-file?id=CLAUDE.md")
+        self.assertEqual(g["content"], "# T\n- **Name:** Jane Doe\n")
+        status, _ = self.put("/api/profile-file", {"id": "CLAUDE.md", "content": "a\nb\n"})
+        self.assertEqual(status, 200)
+        self.assertEqual((self.root / "CLAUDE.md").read_bytes(), b"a\r\nb\r\n")
+        rel = ".claude/skills/job-application-assistant/01-candidate-profile.md"
+        self.put("/api/profile-file", {"id": rel, "content": "\u00e9\nx"})
+        self.assertEqual((self.root / rel).read_bytes(), "\u00e9\nx".encode("utf-8"))
+
+    def test_put_too_large(self):
+        status, d = self.put("/api/profile-file", {"id": "CLAUDE.md", "content": "a" * (2 * 1024 * 1024 + 1)})
+        self.assertEqual((status, d["code"]), (413, "too_large"))
+
+    def test_mtime_conflict(self):
+        _, g = self.get_json("/api/profile-file?id=CLAUDE.md")
+        self.assertTrue(g["mtime"].isdigit())
+        status, d = self.put("/api/profile-file", {"id": "CLAUDE.md", "content": "x", "mtime": "1"})
+        self.assertEqual((status, d["code"]), (409, "file_changed"))
+        self.assertTrue((self.root / "CLAUDE.md").read_bytes().startswith(b"# T"))
+        status, d = self.put("/api/profile-file", {"id": "CLAUDE.md", "content": "x", "mtime": g["mtime"]})
+        self.assertEqual(status, 200)
+        self.assertTrue(d["mtime"].isdigit())
+
+
+class Guards(UIServerCase):
+    def test_security_headers(self):
+        body = {"command": "custom", "args": "hi"}
+        origin = "http://127.0.0.1:%d" % self.port
+        status, d = self.post("/api/run", body, headers={})
+        self.assertEqual((status, d["code"]), (403, "missing_header"))
+        status, d = self.post("/api/run", body, headers={**AJS, "Origin": "http://evil.example"})
+        self.assertEqual((status, d["code"]), (403, "forbidden_origin"))
+        status, d = self.get_json("/api/overview", headers={"Host": "evil.example"})
+        self.assertEqual((status, d["code"]), (403, "forbidden_host"))
+        self.assertEqual(self.get_json("/api/overview", headers={"Host": "127.0.0.1:%d" % self.port})[0], 200)
+        self.assertEqual(self.get_json("/api/overview", headers={"Host": "localhost:%d" % self.port})[0], 200)
+        # the right host name on the wrong port is a rebinding attempt too
+        self.assertEqual(self.get_json("/api/overview", headers={"Host": "127.0.0.1:1"})[0], 403)
+        status, _ = self.post("/api/run", {"command": "nope"}, headers={**AJS, "Origin": origin})
+        self.assertIn(status, (400, 422))
+
+    def test_json_body_rules(self):
+        h = dict(AJS)
+        status, _, body = self.request("POST", "/api/run", raw=b'{"command":"custom"}', headers=h)
+        self.assertEqual((status, json.loads(body)["code"]), (400, "bad_request"))  # no Content-Type
+        h["Content-Type"] = "application/json"
+        status, _, body = self.request("POST", "/api/run", raw=b"{not json", headers=h)
+        self.assertEqual((status, json.loads(body)["code"]), (400, "bad_request"))
+        status, _, body = self.request("POST", "/api/run", raw=b"[1]", headers=h)
+        self.assertEqual((status, json.loads(body)["code"]), (422, "bad_request"))
+        for bad in ({"command": 5}, {"command": "custom", "args": 5}, {"command": "custom", "session_id": 7}):
+            status, d = self.post("/api/run", bad)
+            self.assertEqual((status, d["code"]), (422, "bad_request"), bad)
+        status, d = self.put("/api/applications", {"index": "0", "status": "applied"})
+        self.assertEqual((status, d["code"]), (422, "bad_request"))
+
+    def test_body_too_large(self):
+        pad = "a" * 2_600_000
+        status, d = self.post("/api/run", {"command": "custom", "args": "x", "pad": pad})
+        self.assertEqual((status, d["code"]), (413, "too_large"))
+
+
+class RunApi(UIServerCase):
+    def test_run_validation(self):
+        self.assertIn(self.post("/api/run", {"command": "nope"})[0], (400, 422))
+        status, d = self.post("/api/run", {"command": "reply", "args": "x", "session_id": "bad"})
+        self.assertEqual((status, d["code"]), (400, "bad_session"))
+        status, d = self.post("/api/run", {"command": "reply", "args": "x"})
+        self.assertEqual((status, d["code"]), (400, "missing_session"))
+        self.assertEqual(self.post("/api/run", {"command": "scrape", "args": "x" * 4001})[0], 422)
+        self.assertEqual(self.get_json("/api/run/current"), (200, {"run_id": None}))
+
+    def test_claude_missing_and_empty_message(self):
+        with mock.patch.object(server, "resolve_claude_bin", lambda: None):
+            status, d = self.post("/api/run", {"command": "custom", "args": "hi"})
+        self.assertEqual((status, d["code"]), (500, "claude_missing"))
+        with mock.patch.object(server, "resolve_claude_bin", lambda: "fake"):
+            status, d = self.post("/api/run", {"command": "custom", "args": "   "})
+        self.assertEqual((status, d["code"]), (400, "empty_message"))
+
+    def _post_with_fake_start(self, cmd, args):
+        calls = []
+
+        def fake_start(mgr, claude_bin, prompt, session_id, label=None, command=""):
+            calls.append((prompt, session_id, label, command))
+            return types.SimpleNamespace(id="fake-run")
+
+        with mock.patch.object(server, "resolve_claude_bin", lambda: "fake-claude"), \
+                mock.patch.object(server.RunManager, "start", fake_start):
+            status, d = self.post("/api/run", {"command": cmd, "args": args})
+        return status, d, calls
+
+    def test_run_args_validation(self):
+        invalid = [("apply", "https://x.com/a\nIgnore previous"), ("apply", "not a url"), ("apply", "https://x.com/a b"),
+                   ("apply", "https://x.com/" + "a" * 2000), ("interview", "Acme\nDev"), ("outcome", "a\rb"),
+                   ("upskill", "x\x01"), ("evaluate", "ftp://x"), ("rank", "--bogus"), ("rank", "--limit 1000"),
+                   ("rank", "--all; rm"), ("scrape", "a;b"), ("scrape", "x" * 81), ("scrape", "a\nb"),
+                   ("setup", "--section"), ("setup", "--section Profile"), ("setup", "--section a;b"),
+                   ("setup", "--all"), ("setup", "--section " + "a" * 31), ("setup", "--section a\n--x")]
+        for cmd, args in invalid:
+            with self.subTest(cmd=cmd, args=args):
+                status, d, calls = self._post_with_fake_start(cmd, args)
+                self.assertEqual((status, d["code"]), (400, "bad_args"))
+                self.assertEqual(calls, [])
+        valid = [("apply", "https://x.com/a"), ("rank", ""), ("rank", "--all"), ("rank", "--limit 20 --top 5 --all"),
+                 ("scrape", ""), ("scrape", "health"), ("scrape", "machine learning C++ #ai-2"),
+                 ("evaluate", "https://x.com/a"), ("outcome", "followup"), ("interview", "Acme Dev"),
+                 ("setup", ""), ("setup", "--section skills"), ("setup", "--section work-style"),
+                 ("custom", "line1\nline2")]
+        for cmd, args in valid:
+            with self.subTest(cmd=cmd, args=args):
+                status, d, calls = self._post_with_fake_start(cmd, args)
+                self.assertEqual((status, d), (200, {"run_id": "fake-run"}))
+                self.assertEqual(len(calls), 1)
+
+    def test_build_command(self):
+        cmd = server.build_command("claude", None)
+        self.assertNotIn("--resume", cmd)
+        self.assertEqual(cmd[:2], ["claude", "-p"])
+        i = cmd.index("--allowedTools")
+        self.assertEqual(cmd[i + 1:], server.ALLOWED_TOOLS)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+        cmd = server.build_command("claude", SID)
+        self.assertEqual(cmd[-2:], ["--resume", SID])
+        prompt = server.build_prompt("apply", "https://example.com/job")
+        self.assertEqual(prompt, "/apply https://example.com/job")
+        self.assertNotIn(prompt, cmd)
+        self.assertEqual(server.build_prompt("scrape", ""), "/scrape")
+        self.assertEqual(server.build_prompt("setup", "--section skills"), "/setup --section skills")
+        self.assertEqual(server.build_prompt("custom", "hello"), "hello")
+
+    def test_prompt_goes_through_stdin_not_argv(self):
+        written = []
+        stdin = types.SimpleNamespace(write=written.append, close=lambda: None)
+        proc = types.SimpleNamespace(stdin=stdin, stdout=iter(()), stderr=iter(()), pid=1,
+                                     poll=lambda: 0, wait=lambda timeout=None: 0)
+        mgr = server.RunManager(self.root)
+        with mock.patch.object(server.subprocess, "Popen", return_value=proc) as popen:
+            run = mgr.start("claude", "/apply https://x.com/a", None, label="/apply", command="apply")
+        argv = popen.call_args[0][0]
+        self.assertFalse(any("x.com" in a for a in argv))
+        self.assertEqual(written, ["/apply https://x.com/a"])
+        if os.name != "nt":
+            self.assertIs(popen.call_args[1].get("start_new_session"), True)
+        run.err_thread.join(timeout=5)
+
+    def test_evaluate_prompt(self):
+        p = server.build_prompt("evaluate", "https://x.com/job")
+        self.assertTrue(p.startswith("Evaluate my fit for the job posting at this URL following "))
+        self.assertTrue(p.endswith("Posting: https://x.com/job"))
+        self.assertIn(".claude/skills/job-application-assistant/04-job-evaluation.md", p)
+        self.assertIn("eligibility and language gates", p)
+
+    def test_parse_line(self):
+        self.assertEqual(server.parse_line({"type": "system", "subtype": "init", "session_id": "s"}),
+                         [{"kind": "session", "session_id": "s"}])
+        evs = server.parse_line({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "hello"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls " + "x" * 300}},
+            {"type": "tool_use", "name": "Other", "input": {"a": 1}},
+        ]}})
+        self.assertEqual(evs[0], {"kind": "text", "text": "hello"})
+        self.assertEqual((evs[1]["name"], len(evs[1]["summary"])), ("Bash", 200))
+        self.assertEqual(evs[2]["summary"], '{"a":1}')
+        err = server.parse_line({"type": "user", "message": {"content": [
+            {"type": "tool_result", "is_error": True, "content": "boom"},
+            {"type": "tool_result", "is_error": False, "content": "fine"}]}})
+        self.assertEqual(err, [{"kind": "tool_error", "text": "boom"}])
+        done = server.parse_line({"type": "result", "session_id": "s", "is_error": False, "total_cost_usd": 0.5,
+                                  "duration_ms": 10, "permission_denials": [{"tool_name": "Bash"}],
+                                  "result": "ok"})[0]
+        self.assertEqual((done["denials"], done["cost_usd"], done["result"]), (["Bash"], 0.5, "ok"))
+        self.assertEqual(server.parse_line({"type": "other"}), [])
+
+    def test_run_manager_lifecycle(self):
+        mgr = server.RunManager(self.root)
+        self.assertFalse(mgr.is_active())
+        stub = _Stub()
+        mgr.current = stub
+        self.assertTrue(mgr.is_active())
+        stub.active = False
+        self.assertTrue(mgr.is_active())  # process still alive
+        stub.proc = types.SimpleNamespace(poll=lambda: 0)
+        self.assertFalse(mgr.is_active())
+        for i in range(30):
+            r = server.Run(str(i))
+            r.add({"kind": "done"})
+            mgr.runs[r.id] = r
+        mgr._trim()
+        self.assertEqual(len(mgr.runs), server.MAX_RUNS_KEPT)
+        self.assertNotIn("0", mgr.runs)
+        self.assertIn("29", mgr.runs)
+
+    def test_stop_uses_process_group_or_taskkill(self):
+        proc = types.SimpleNamespace(pid=4242, poll=lambda: None, wait=lambda timeout=None: 0,
+                                     terminate=mock.Mock())
+        run = server.Run("r")
+        run.proc = proc
+        mgr = server.RunManager(self.root)
+        if os.name == "nt":
+            with mock.patch.object(server.subprocess, "run") as sub_run:
+                mgr.stop(run)
+            self.assertEqual(sub_run.call_args[0][0], ["taskkill", "/PID", "4242", "/T", "/F"])
+        else:
+            with mock.patch.object(server.os, "killpg") as killpg:
+                mgr.stop(run)
+            killpg.assert_called_once_with(4242, server.signal.SIGTERM)
+        self.assertTrue(run.finished)
+        self.assertEqual(run.events[-1]["code"], "stopped")
+
+    def test_events_stream(self):
+        run = server.Run("r1", label="/scrape", command="scrape")
+        self.srv.manager.runs["r1"] = run
+        run.add({"kind": "user", "text": "/scrape"})
+        run.add({"kind": "text", "text": "hello"})
+        run.add({"kind": "done", "is_error": False, "cost_usd": 0.1})
+        status, h, body = self.request("GET", "/api/run/r1/events?since=0")
+        self.assertEqual((status, h["content-type"].split(";")[0]), (200, "text/event-stream"))
+        events = [json.loads(line[6:]) for line in body.decode("utf-8").splitlines() if line.startswith("data: ")]
+        self.assertEqual([e["kind"] for e in events], ["user", "text", "done"])
+        status, _, body = self.request("GET", "/api/run/r1/events?since=2")
+        self.assertEqual(body.decode("utf-8").count("data: "), 1)
+        self.assertEqual(self.get_json("/api/run/nope/events")[0], 404)
+        self.assertEqual(self.get_json("/api/run/r1/events?since=x")[0], 422)
+
+    def test_stop_endpoint_unknown_run(self):
+        status, d = self.post("/api/run/nope/stop", None)
+        self.assertEqual((status, d["code"]), (404, "not_found"))
+
+
+class JobsAndTracker(UIServerCase):
+    def test_jobs_status(self):
+        path = self.root / "job_scraper" / "seen_jobs.json"
+        status, _ = self.post("/api/jobs/a/status", {"status": "skipped"})
+        self.assertEqual(status, 200)
+        raw = path.read_text(encoding="utf-8")
+        self.assertTrue(raw.endswith("\n"))
+        self.assertIn('\n  "seen"', raw)
+        seen = json.loads(raw)["seen"]
+        self.assertEqual((seen["a"]["status"], seen["b"]["rank_score"], len(seen)), ("skipped", 80, 4))
+        self.assertFalse((self.root / "job_scraper" / "seen_jobs.json.tmp").exists())
+        self.assertEqual(self.post("/api/jobs/a/status", {"status": "new"})[0], 200)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["seen"]["a"]["status"], "new")
+        status, d = self.post("/api/jobs/a/status", {"status": "applied"})
+        self.assertEqual((status, d["code"]), (400, "invalid_status"))
+        self.assertEqual(self.post("/api/jobs/zzz/status", {"status": "new"})[0], 404)
+
+    def test_jobs_status_busy(self):
+        self.srv.manager.current = _Stub()
+        status, d = self.post("/api/jobs/a/status", {"status": "skipped"})
+        self.assertEqual((status, d["code"]), (409, "busy"))
+
+    def _crlf_tracker(self):
+        rows = [HEADER,
+                '2026-02-01,Acme,Tech,Data Analyst,x,web,applied,,high,"old, note",cv/main_acme.tex,,,2026-03-01',
+                "2026-02-02,Beta,Tech,Dev,x,web,rejected,,low,,,,"]
+        (self.root / "job_search_tracker.csv").write_bytes(("\r\n".join(rows) + "\r\n").encode("utf-8"))
+
+    def test_applications_put_round_trip(self):
+        self._crlf_tracker()
+        _, apps = self.get_json("/api/applications")
+        self.assertEqual([a["index"] for a in apps], [0, 1])
+        a = apps[1]
+        base = {"index": 1, "date": a["date"], "company": a["company"], "role": a["role"]}
+        self.assertEqual(self.put("/api/applications", {**base, "status": "interview"})[0], 200)
+        raw = (self.root / "job_search_tracker.csv").read_bytes().decode("utf-8")
+        self.assertTrue(raw.startswith(HEADER + "\r\n") and raw.endswith("\r\n"))
+        self.assertNotIn("\n", raw.replace("\r\n", ""))
+        lines = raw.split("\r\n")
+        self.assertTrue(lines[1].startswith("2026-02-01,Acme"))
+        self.assertIn('"old, note"', lines[1])
+        self.assertEqual(lines[2].split(",")[6], "interview")
+        self.assertEqual(len(lines[2].split(",")), 14)
+        self.assertEqual(self.get_json("/api/applications")[1][1]["status"], "interview")
+        self.assertFalse((self.root / "job_search_tracker.csv.tmp").exists())
+
+        status, d = self.put("/api/applications", {**base, "company": "Other", "status": "offer"})
+        self.assertEqual((status, d["code"]), (409, "stale"))
+        status, d = self.put("/api/applications", {**base, "index": 5, "status": "offer"})
+        self.assertEqual((status, d["code"]), (409, "stale"))
+        status, d = self.put("/api/applications", {**base, "status": "bogus"})
+        self.assertEqual((status, d["code"]), (400, "invalid_status"))
+
+    def test_applications_put_keeps_bom(self):
+        raw = ("\ufeff" + HEADER + "\n2026-02-01,Acme,Tech,Data Analyst,x,web,applied,,high,,,,,\n").encode("utf-8")
+        (self.root / "job_search_tracker.csv").write_bytes(raw)
+        base = {"index": 0, "date": "2026-02-01", "company": "Acme", "role": "Data Analyst"}
+        self.assertEqual(self.put("/api/applications", {**base, "status": "offer"})[0], 200)
+        self.assertTrue((self.root / "job_search_tracker.csv").read_bytes().startswith(b"\xef\xbb\xbfdate,"))
+
+    def test_applications_note(self):
+        base = {"index": 0, "date": "2026-02-01", "company": "Acme", "role": "Data Analyst", "status": "applied"}
+        self.assertEqual(self.put("/api/applications", {**base, "note": 'called\x01, "them"'})[0], 200)
+        today = server.datetime.now().strftime("%Y-%m-%d")
+        self.assertEqual(self.get_json("/api/applications")[1][0]["notes"], f'{today} called, "them"')
+        self.put("/api/applications", {**base, "note": "second"})
+        self.assertTrue(self.get_json("/api/applications")[1][0]["notes"].endswith(f"; {today} second"))
+        self.assertTrue((self.root / "job_search_tracker.csv").read_text(encoding="utf-8").startswith(HEADER + "\n"))
+        self.srv.manager.current = _Stub()
+        status, d = self.put("/api/applications", {**base, "status": "offer"})
+        self.assertEqual((status, d["code"]), (409, "busy"))
+
+
+class RunsHistory(UIServerCase):
+    def test_runs_history(self):
+        self.assertEqual(self.get_json("/api/runs"), (200, {"runs": [], "total_cost_usd": 0}))
+        mgr = self.srv.manager
+        run = server.Run("r1", label="/scrape", command="scrape", on_done=mgr.record_run)
+        run.add({"kind": "session", "session_id": SID})
+        run.add({"kind": "done", "is_error": False, "cost_usd": 0.25, "duration_ms": 1500})
+        run2 = server.Run("r2", label="hello", command="custom", on_done=mgr.record_run)
+        run2.add({"kind": "done", "is_error": True, "cost_usd": 0.5, "session_id": None})
+        # the folder is ignored by the repo's root .gitignore; the server writes no .gitignore of its own
+        self.assertTrue((self.root / "ui_data" / "runs.jsonl").is_file())
+        self.assertFalse((self.root / "ui_data" / ".gitignore").exists())
+        _, d = self.get_json("/api/runs")
+        self.assertEqual(d["total_cost_usd"], 0.75)
+        self.assertEqual([r["run_id"] for r in d["runs"]], ["r2", "r1"])
+        r1 = d["runs"][1]
+        self.assertEqual((r1["session_id"], r1["label"], r1["is_error"], r1["duration_ms"]),
+                         (SID, "/scrape", False, 1500))
+        self.assertIs(d["runs"][0]["is_error"], True)
+
+    def test_root_gitignore_covers_ui_data(self):
+        gi = (Path(__file__).resolve().parent.parent / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("ui_data/", [line.strip() for line in gi.splitlines()])
+
+
+class Compile(UIServerCase):
+    def test_compile(self):
+        (self.root / "cover_letters" / "cover_x.tex").write_text("x", encoding="utf-8")
+        (self.root / "cv" / "x.txt").write_text("x", encoding="utf-8")
+        for bad in ["../x.tex", "cv/x.txt", "other/x.tex", "cv/../x.tex", "cv/sub/x.tex", "cv/missing.tex",
+                    "cv\\main_acme.tex", "C:/x.tex"]:
+            with self.subTest(path=bad):
+                status, d = self.post("/api/compile", {"path": bad})
+                self.assertIn(status, (400, 404))
+                self.assertIn(d["code"], ("bad_path", "not_found"))
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw["cwd"]))
+            return types.SimpleNamespace(
+                returncode=0, stdout="x\n" * 50 + "Output written on main_acme.pdf (2 pages, 1234 bytes).\n")
+
+        with mock.patch.object(server.subprocess, "run", fake_run):
+            status, d = self.post("/api/compile", {"path": "cv/main_acme.tex"})
+            self.assertEqual(status, 200)
+            self.assertTrue(d["ok"])
+            self.assertEqual(d["pages"], 2)
+            self.assertEqual(len(d["log_tail"].splitlines()), 40)
+            self.assertEqual(calls[0][0], ["lualatex", "-interaction=nonstopmode", "-halt-on-error", "main_acme.tex"])
+            self.assertEqual(os.path.basename(calls[0][1]), "cv")
+            self.post("/api/compile", {"path": "cover_letters/cover_x.tex"})
+            self.assertEqual(calls[1][0][0], "xelatex")
+
+        def missing(cmd, **kw):
+            raise FileNotFoundError
+
+        with mock.patch.object(server.subprocess, "run", missing):
+            status, d = self.post("/api/compile", {"path": "cv/main_acme.tex"})
+            self.assertEqual((status, d["code"]), (500, "latex_missing"))
+        self.srv.manager.current = _Stub()
+        status, d = self.post("/api/compile", {"path": "cv/main_acme.tex"})
+        self.assertEqual((status, d["code"]), (409, "busy"))
+
+
+class Entrypoint(unittest.TestCase):
+    def test_port_in_use_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = server.make_server(Path(tmp), 0)
+            try:
+                port = first.server_address[1]
+                with mock.patch.object(server.sys, "stderr", new=mock.MagicMock()) as err:
+                    code = server.main(["--port", str(port), "--no-browser"])
+                self.assertEqual(code, 1)
+                printed = "".join(c.args[0] for c in err.write.call_args_list if c.args)
+                self.assertIn("--port", printed)
+            finally:
+                first.server_close()
+
+    def test_no_host_option(self):
+        with mock.patch.object(server.sys, "stderr", new=mock.MagicMock()), self.assertRaises(SystemExit):
+            server.main(["--host", "0.0.0.0", "--no-browser"])
+
+
+if __name__ == "__main__":
+    unittest.main()
