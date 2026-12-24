@@ -23,11 +23,15 @@ import http.client
 import importlib.util
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
@@ -37,6 +41,9 @@ _spec = importlib.util.spec_from_file_location("ajs_ui_server", SERVER)
 server = importlib.util.module_from_spec(_spec)
 sys.modules["ajs_ui_server"] = server
 _spec.loader.exec_module(server)
+_gspec = importlib.util.spec_from_file_location("ajs_bash_guard", SERVER.parent / "bash_guard.py")
+bash_guard = importlib.util.module_from_spec(_gspec)
+_gspec.loader.exec_module(bash_guard)
 
 HEADER = ("date,company,sector,role,role_type,channel,status,contact_person,fit_rating,notes,"
           "cv_file,cover_letter_file,source,deadline")
@@ -257,7 +264,9 @@ class StaticAndFiles(UIServerCase):
     def test_index_and_static(self):
         status, h, body = self.get("/")
         self.assertEqual(status, 200)
-        self.assertEqual(h["content-security-policy"], "default-src 'self'; frame-src 'self'; img-src 'self' data:")
+        self.assertEqual(h["content-security-policy"], server.CSP_INDEX)
+        self.assertIn("default-src 'self'", server.CSP_INDEX)
+        self.assertIn("frame-ancestors 'none'", server.CSP_INDEX)
         self.assertIn(b"i18n.js", body)
         for name, ctype in (("i18n.js", "text/javascript; charset=utf-8"), ("app.js", "text/javascript; charset=utf-8"),
                             ("style.css", "text/css; charset=utf-8")):
@@ -266,9 +275,14 @@ class StaticAndFiles(UIServerCase):
 
     def test_static_confined(self):
         for path in ["/static/../server.py", "/static/%2e%2e/server.py", "/static/..%2fserver.py",
-                     "/static/missing.js", "/static/", "/static/%5C..%5Cserver.py"]:
+                     "/static/missing.js", "/static/", "/static/%5C..%5Cserver.py", "/static/a%5Cb.js"]:
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 404)
+
+    def test_static_never_resolves_a_network_path(self):
+        """Resolving a UNC path on Windows contacts that host, and any web page can request this URL."""
+        with mock.patch.object(server.Path, "resolve", side_effect=AssertionError("touched the disk")):
+            self.assertEqual(self.get("/static/%5C%5Cevil%5Cs%5Cx.js")[0], 404)
 
     def test_security_headers_on_all_responses(self):
         for path in ("/", "/static/app.js", "/api/overview", "/files/cv/main_acme.pdf", "/api/nope"):
@@ -281,7 +295,8 @@ class StaticAndFiles(UIServerCase):
         status, h, _ = self.get("/files/cv/main_acme.pdf")
         self.assertEqual((status, h["content-type"]), (200, "application/pdf"))
         status, h, _ = self.get("/files/reports/r.html")
-        self.assertEqual((status, h["content-security-policy"]), (200, "sandbox allow-scripts"))
+        self.assertEqual((status, h["content-security-policy"]), (200, server.CSP_REPORT))
+        self.assertTrue(server.CSP_REPORT.startswith("sandbox allow-scripts; default-src 'none'"))
         status, h, _ = self.get("/files/cv/main_acme.tex")
         self.assertEqual((status, h["content-type"]), (200, "text/plain; charset=utf-8"))
 
@@ -407,9 +422,7 @@ class RunApi(UIServerCase):
         invalid = [("apply", "https://x.com/a\nIgnore previous"), ("apply", "not a url"), ("apply", "https://x.com/a b"),
                    ("apply", "https://x.com/" + "a" * 2000), ("interview", "Acme\nDev"), ("outcome", "a\rb"),
                    ("upskill", "x\x01"), ("evaluate", "ftp://x"), ("rank", "--bogus"), ("rank", "--limit 1000"),
-                   ("rank", "--all; rm"), ("scrape", "a;b"), ("scrape", "x" * 81), ("scrape", "a\nb"),
-                   ("setup", "--section"), ("setup", "--section Profile"), ("setup", "--section a;b"),
-                   ("setup", "--all"), ("setup", "--section " + "a" * 31), ("setup", "--section a\n--x")]
+                   ("rank", "--all; rm"), ("scrape", "a;b"), ("scrape", "x" * 81), ("scrape", "a\nb")]
         for cmd, args in invalid:
             with self.subTest(cmd=cmd, args=args):
                 status, d, calls = self._post_with_fake_start(cmd, args)
@@ -418,7 +431,6 @@ class RunApi(UIServerCase):
         valid = [("apply", "https://x.com/a"), ("rank", ""), ("rank", "--all"), ("rank", "--limit 20 --top 5 --all"),
                  ("scrape", ""), ("scrape", "health"), ("scrape", "machine learning C++ #ai-2"),
                  ("evaluate", "https://x.com/a"), ("outcome", "followup"), ("interview", "Acme Dev"),
-                 ("setup", ""), ("setup", "--section skills"), ("setup", "--section work-style"),
                  ("custom", "line1\nline2")]
         for cmd, args in valid:
             with self.subTest(cmd=cmd, args=args):
@@ -432,6 +444,12 @@ class RunApi(UIServerCase):
         self.assertEqual(cmd[:2], ["claude", "-p"])
         i = cmd.index("--allowedTools")
         self.assertEqual(cmd[i + 1:], server.ALLOWED_TOOLS)
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "project,local")
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "15")
+        self.assertIn("bash_guard.py", cmd[cmd.index("--settings") + 1])
+        j = cmd.index("--disallowedTools")
+        self.assertEqual(cmd[j + 1:i], server.DISALLOWED_TOOLS)
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
         cmd = server.build_command("claude", SID)
         self.assertEqual(cmd[-2:], ["--resume", SID])
@@ -439,8 +457,23 @@ class RunApi(UIServerCase):
         self.assertEqual(prompt, "/apply https://example.com/job")
         self.assertNotIn(prompt, cmd)
         self.assertEqual(server.build_prompt("scrape", ""), "/scrape")
-        self.assertEqual(server.build_prompt("setup", "--section skills"), "/setup --section skills")
         self.assertEqual(server.build_prompt("custom", "hello"), "hello")
+
+    def test_allowed_tools_are_narrow(self):
+        """A posting is untrusted: no rule may match a script the run itself could have written."""
+        repo = SERVER.parent.parent
+        for rule in server.ALLOWED_TOOLS:
+            with self.subTest(rule=rule):
+                self.assertNotIn(rule, ("Bash", "Read", "Glob", "Grep", "Edit", "Write"))
+                self.assertNotIn("/*", rule)
+        for script in server.HELPER_SCRIPTS:
+            self.assertTrue((repo / script).is_file(), script)
+        self.assertIn("Edit(/ui/**)", server.DISALLOWED_TOOLS)
+
+    def test_budget_override(self):
+        for value, expected in (("3.5", 3.5), ("", 15.0), ("nope", 15.0), ("-1", 15.0), ("nan", 15.0)):
+            with mock.patch.dict(os.environ, {"JOBDECK_MAX_USD": value}):
+                self.assertEqual(server.max_budget(), expected, value)
 
     def test_prompt_goes_through_stdin_not_argv(self):
         written = []
@@ -479,6 +512,10 @@ class RunApi(UIServerCase):
             {"type": "tool_result", "is_error": True, "content": "boom"},
             {"type": "tool_result", "is_error": False, "content": "fine"}]}})
         self.assertEqual(err, [{"kind": "tool_error", "text": "boom"}])
+        null_text = {"type": "tool_result", "is_error": True, "content": [{"type": "text", "text": None}]}
+        self.assertEqual(server.parse_line({"type": "user", "message": {"content": [null_text]}})[0]["text"], "")
+        over = server.parse_line({"type": "result", "subtype": "error_max_budget_usd"})[0]
+        self.assertEqual((over["code"], over["is_error"]), ("over_budget", True))
         done = server.parse_line({"type": "result", "session_id": "s", "is_error": False, "total_cost_usd": 0.5,
                                   "duration_ms": 10, "permission_denials": [{"tool_name": "Bash"}],
                                   "result": "ok"})[0]
@@ -553,7 +590,12 @@ class JobsAndTracker(UIServerCase):
         self.assertEqual((seen["a"]["status"], seen["b"]["rank_score"], len(seen)), ("skipped", 80, 4))
         self.assertFalse((self.root / "job_scraper" / "seen_jobs.json.tmp").exists())
         self.assertEqual(self.post("/api/jobs/a/status", {"status": "new"})[0], 200)
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["seen"]["a"]["status"], "new")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["seen"]["a"]["status"], "ranked")
+        self.assertEqual([f.name for f in path.parent.iterdir()], ["seen_jobs.json"])  # no temp file left
+        self.post("/api/jobs/c/status", {"status": "skipped"})
+        self.post("/api/jobs/c/status", {"status": "new"})
+        c = json.loads(path.read_text(encoding="utf-8"))["seen"]["c"]
+        self.assertEqual((c["status"], "ui_prev_status" in c), ("new", False))
         status, d = self.post("/api/jobs/a/status", {"status": "applied"})
         self.assertEqual((status, d["code"]), (400, "invalid_status"))
         self.assertEqual(self.post("/api/jobs/zzz/status", {"status": "new"})[0], 404)
@@ -605,13 +647,191 @@ class JobsAndTracker(UIServerCase):
         base = {"index": 0, "date": "2026-02-01", "company": "Acme", "role": "Data Analyst", "status": "applied"}
         self.assertEqual(self.put("/api/applications", {**base, "note": 'called\x01, "them"'})[0], 200)
         today = server.datetime.now().strftime("%Y-%m-%d")
-        self.assertEqual(self.get_json("/api/applications")[1][0]["notes"], f'{today} called, "them"')
+        self.assertEqual(self.get_json("/api/applications")[1][0]["notes"], f"{today} called - 'them'")
+        # no quoted field may appear: /outcome keeps the tracker free of commas and quotes
+        self.assertNotIn('"', (self.root / "job_search_tracker.csv").read_text(encoding="utf-8"))
         self.put("/api/applications", {**base, "note": "second"})
         self.assertTrue(self.get_json("/api/applications")[1][0]["notes"].endswith(f"; {today} second"))
         self.assertTrue((self.root / "job_search_tracker.csv").read_text(encoding="utf-8").startswith(HEADER + "\n"))
         self.srv.manager.current = _Stub()
         status, d = self.put("/api/applications", {**base, "status": "offer"})
         self.assertEqual((status, d["code"]), (409, "busy"))
+
+
+    def test_leaving_drafted_sets_the_sending_date(self):
+        path = self.root / "job_search_tracker.csv"
+        path.write_text(HEADER + "\n2026-01-01,Acme,,Dev,,,drafted,,,,,,,\n", encoding="utf-8")
+        base = {"index": 0, "date": "2026-01-01", "company": "Acme", "role": "Dev"}
+        today = server.date.today().isoformat()
+        status, d = self.put("/api/applications", {**base, "status": "applied"})
+        self.assertEqual((status, d["date_updated"]), (200, today))
+        self.assertTrue(path.read_text(encoding="utf-8").splitlines()[1].startswith(today + ",Acme"))
+        status, d = self.put("/api/applications", {**base, "date": today, "status": "interview"})
+        self.assertIsNone(d["date_updated"])
+
+    def test_note_on_legacy_status_and_prev_status(self):
+        path = self.root / "job_search_tracker.csv"
+        path.write_text(HEADER + "\n2026-01-01,Acme,,Dev,,,no response,,,,,,,\n", encoding="utf-8")
+        base = {"index": 0, "date": "2026-01-01", "company": "Acme", "role": "Dev"}
+        self.assertEqual(self.put("/api/applications", {**base, "note": "hi"})[0], 200)
+        self.assertEqual(self.get_json("/api/applications")[1][0]["status"], "no response")
+        self.assertEqual(self.put("/api/applications", base)[0], 422)
+        status, d = self.put("/api/applications", {**base, "prev_status": "applied", "status": "offer"})
+        self.assertEqual((status, d["code"]), (409, "stale"))
+
+    def test_locked_file_is_reported_and_leaves_no_temp(self):
+        before = sorted(p.name for p in self.root.iterdir())
+        base = {"index": 0, "date": "2026-02-01", "company": "Acme", "role": "Data Analyst"}
+        with mock.patch.object(server.os, "replace", side_effect=PermissionError):
+            status, d = self.put("/api/applications", {**base, "status": "offer"})
+        self.assertEqual((status, d["code"]), (409, "file_locked"))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)
+
+    def test_quiet_and_deadline_fields(self):
+        def day(n):
+            return (server.date.today() + timedelta(days=n)).isoformat()
+        rows = [f"{day(-30)},A,,R,,,applied,,,,,,,", f"{day(-30)},B,,R,,,applied,,,{day(-3)} called,,,,",
+                f"{day(-30)},C,,R,,,applied,,,followed up {day(-20)}; followed up {day(-12)},,,,",
+                f"{day(-30)},D,,R,,,drafted,,,,,,,{day(2)}"]
+        (self.root / "job_search_tracker.csv").write_text("\n".join([HEADER, *rows]) + "\n", encoding="utf-8")
+        _, apps = self.get_json("/api/applications")
+        self.assertEqual([(a["days_quiet"], a["followup_due"]) for a in apps],
+                         [(30, True), (3, False), (12, False), (None, False)])
+        self.assertEqual(apps[3]["deadline_days"], 2)
+
+    def test_job_already_in_tracker_is_flagged(self):
+        path = self.root / "job_scraper" / "seen_jobs.json"
+        path.write_text(json.dumps({"seen": {"a": {"title": "data-analyst", "company": "ACME"},
+                                             "b": {"title": "Other", "company": "Acme"}}}), encoding="utf-8")
+        jobs = {j["key"]: j["tracked_status"] for j in self.get_json("/api/jobs")[1]}
+        self.assertEqual(jobs, {"a": "applied", "b": None})
+        with open(self.root / "job_search_tracker.csv", "a", encoding="utf-8") as fh:
+            fh.write("2025-01-01,Acme,,Data Analyst,,,rejected,,,,,,,\n")  # older, though later in the file
+        a = next(j for j in self.get_json("/api/jobs")[1] if j["key"] == "a")
+        self.assertEqual((a["tracked_status"], a["tracked_index"]), ("applied", 0))
+
+
+class BrokenData(UIServerCase):
+    """A file that exists but cannot be read must be reported, never shown as empty."""
+
+    def warnings(self):
+        status, d = self.get_json("/api/overview")
+        self.assertEqual(status, 200)
+        return d["warnings"]
+
+    def test_tracker(self):
+        path = self.root / "job_search_tracker.csv"
+        self.assertEqual(self.warnings(), [])
+        path.write_text(HEADER.replace(",", ";") + "\na;b\n", encoding="utf-8")
+        self.assertEqual(self.warnings(), ["tracker_columns"])
+        path.write_bytes((HEADER + "\n2026-01-01,Caf\u00e9").encode("cp1252"))
+        self.assertEqual(self.warnings(), ["tracker_unreadable"])
+        self.assertEqual(self.get_json("/api/applications"), (200, []))
+
+    def test_jobs(self):
+        path = self.root / "job_scraper" / "seen_jobs.json"
+        for raw in ("{half", '{"seen": [1]}', "[]"):
+            path.write_text(raw, encoding="utf-8")
+            self.assertEqual(self.warnings(), ["jobs_unreadable"], raw)
+        flat = '\ufeff{"k": {"title": "x\\ud83d", "rank_score": NaN}, "junk": 1}'
+        path.write_text(flat, encoding="utf-8")  # BOM, no "seen", lone surrogate, NaN
+        self.assertEqual(self.warnings(), [])
+        _, jobs = self.get_json("/api/jobs")
+        self.assertEqual([(j["key"], j["rank_score"]) for j in jobs], [("k", None)])
+
+    def test_profile_not_utf8(self):
+        (self.root / "CLAUDE.md").write_bytes(b"caf\xe9")
+        status, d = self.get_json("/api/profile-file?id=CLAUDE.md")
+        self.assertEqual((status, d["code"]), (422, "not_utf8"))
+
+    def test_learning_plans_are_listed_and_served(self):
+        (self.root / "upskill").mkdir()
+        (self.root / "upskill" / "report-2026-01-01.md").write_text("# Plan", encoding="utf-8")
+        plan = next(d for d in self.get_json("/api/documents")[1] if d["kind"] == "plan")
+        self.assertEqual(self.get("/files/" + plan["md"])[0], 200)
+
+
+class RealProcess(unittest.TestCase):
+    """The run lifecycle over a real child process (a Python script standing in for claude)."""
+
+    def start(self, code):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mgr = server.RunManager(Path(tmp.name))
+        with mock.patch.object(server, "build_command", lambda *a, **k: [sys.executable, "-c", code]), \
+                mock.patch.object(server.subprocess, "Popen", self.popen_elsewhere):
+            run = mgr.start("claude", "hi", None, label="hi", command="custom")
+        self.addCleanup(mgr.shutdown)
+        return mgr, run
+
+    @staticmethod
+    def popen_elsewhere(cmd, _popen=subprocess.Popen, **kw):
+        # not inside the temporary folder: Windows cannot delete the folder a process runs in
+        return _popen(cmd, **{**kw, "cwd": str(SERVER.parent)})
+
+    def wait_until(self, cond, seconds=15):
+        end = time.time() + seconds
+        while not cond() and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(cond())
+
+    def test_stop_is_reported_as_stopped(self):
+        mgr, run = self.start("import time; time.sleep(60)")
+        mgr.stop(run)
+        self.wait_until(lambda: not mgr.is_active())
+        self.assertEqual([e["code"] for e in run.events if e["kind"] == "done"], ["stopped"])
+
+    def test_shutdown_ends_the_process(self):
+        mgr, run = self.start("import time; time.sleep(60)")
+        mgr.shutdown()
+        self.assertIsNotNone(run.proc.poll())
+
+    def test_leftover_child_holding_the_pipe_does_not_block(self):
+        mgr, run = self.start("import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+                              "'import time; time.sleep(8)'])")
+        self.wait_until(lambda: not mgr.is_active(), 7)
+        self.assertEqual(run.events[-1]["code"], "process_exited")
+
+
+class BashGuard(unittest.TestCase):
+    def test_allowed(self):
+        for cmd in ("lualatex -interaction=nonstopmode main_a.tex", "python tools/rank_state.py candidates",
+                    "cd cv && lualatex -interaction=nonstopmode main_a.tex 2>&1 | tail -5",
+                    "cd ../cover_letters && xelatex -interaction=nonstopmode cover_a.tex > /dev/null 2>&1",
+                    "lualatex -interaction=nonstopmode -output-directory=build x.tex && mv build/x.pdf ./",
+                    "which lualatex", "grep -c latex README.md"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(bash_guard.reason_to_deny(cmd))
+
+    def test_denied(self):
+        base = "lualatex -interaction=nonstopmode "
+        for cmd in (base + "--shell-escape x.tex", base + '"--shell-escape" x.tex', base + "x.tex --shell-escape",
+                    base + "-shell-escape x.tex", base + "-output-directory=../ui x.tex", base + "../x.tex",
+                    base + "$(echo --shell-escape) x.tex", "true; " + base + "-shell-escape x.tex",
+                    "echo hi && lualatex --shell-escape x.tex", "lualatex x.tex", base + "\\\n--shell-escape x.tex",
+                    "echo a\n" + base + "--shell-escape x.tex", "echo & xelatex --shell-escape x", None, 5):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(bash_guard.reason_to_deny(cmd))
+
+    def test_hook_protocol_fails_closed(self):
+        def run(text):
+            return subprocess.run([sys.executable, str(SERVER.parent / "bash_guard.py")], input=text,
+                                  capture_output=True, text=True, timeout=30).stdout
+        self.assertEqual(run('{"tool_input": {"command": "ls"}}'), "")
+        for bad in ("", "{}", '{"tool_input": {"command": "lualatex --shell-escape x.tex"}}'):
+            out = json.loads(run(bad))["hookSpecificOutput"]
+            self.assertEqual((out["hookEventName"], out["permissionDecision"]), ("PreToolUse", "deny"))
+
+
+class Translations(unittest.TestCase):
+    def test_same_keys_and_placeholders(self):
+        text = (SERVER.parent / "static" / "i18n.js").read_text(encoding="utf-8")
+        blocks = re.split(r"\n  es: \{", text)
+        en, es = (dict(re.findall(r'(?m)^    "([^"]+)": "(.*)",$', b)) for b in blocks)
+        self.assertGreater(len(en), 200)
+        self.assertEqual(set(en), set(es))
+        for key in en:
+            self.assertEqual(sorted(re.findall(r"\{\w+\}", en[key])), sorted(re.findall(r"\{\w+\}", es[key])), key)
 
 
 class RunsHistory(UIServerCase):
@@ -651,12 +871,11 @@ class Compile(UIServerCase):
                 self.assertIn(d["code"], ("bad_path", "not_found"))
         calls = []
 
-        def fake_run(cmd, **kw):
-            calls.append((cmd, kw["cwd"]))
-            return types.SimpleNamespace(
-                returncode=0, stdout="x\n" * 50 + "Output written on main_acme.pdf (2 pages, 1234 bytes).\n")
+        def fake_run(cmd, cwd, timeout):
+            calls.append((cmd, str(cwd)))
+            return 0, "x\n" * 50 + "Output written on main_acme.pdf (2 pages, 1234 bytes).\n"
 
-        with mock.patch.object(server.subprocess, "run", fake_run):
+        with mock.patch.object(server, "run_with_timeout", fake_run):
             status, d = self.post("/api/compile", {"path": "cv/main_acme.tex"})
             self.assertEqual(status, 200)
             self.assertTrue(d["ok"])
@@ -667,15 +886,23 @@ class Compile(UIServerCase):
             self.post("/api/compile", {"path": "cover_letters/cover_x.tex"})
             self.assertEqual(calls[1][0][0], "xelatex")
 
-        def missing(cmd, **kw):
+        def missing(cmd, cwd, timeout):
             raise FileNotFoundError
 
-        with mock.patch.object(server.subprocess, "run", missing):
+        with mock.patch.object(server, "run_with_timeout", missing):
             status, d = self.post("/api/compile", {"path": "cv/main_acme.tex"})
             self.assertEqual((status, d["code"]), (500, "latex_missing"))
         self.srv.manager.current = _Stub()
         status, d = self.post("/api/compile", {"path": "cv/main_acme.tex"})
         self.assertEqual((status, d["code"]), (409, "busy"))
+
+
+    def test_timeout_ends_the_process(self):
+        t0 = time.time()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            server.run_with_timeout([sys.executable, "-c", "import time; time.sleep(60)"], SERVER.parent, 1)
+        self.assertLess(time.time() - t0, 20)
+        self.assertEqual(server.run_with_timeout([sys.executable, "-c", "print('ok')"], SERVER.parent, 30)[0], 0)
 
 
 class Entrypoint(unittest.TestCase):

@@ -13,6 +13,10 @@ A local web interface for running your job search with [Claude Code](https://cla
 python3 ui/server.py   # Windows: double-click ui/start.bat
 ```
 
+<p align="center">
+  <img src="assets/readme/jobdeck.png" alt="The Jobs tab of Jobdeck with fictional data: ranked postings with score, deadline and warnings, and one posting open with its strengths and gaps." width="100%">
+</p>
+
 A small local page launches the workflow commands and shows the files they write: jobs, applications, documents, your profile, and a live Claude console with run costs. It uses only the Python standard library, listens on `127.0.0.1` only, and comes in English and Spanish.
 
 It needs Python 3.10+ and the Claude Code CLI; compiling PDFs from it needs the TeX setup from [SETUP.md](SETUP.md). Each run uses your Claude plan or API credits. Details, the permission list, and the security model are in [ui/README.md](ui/README.md).

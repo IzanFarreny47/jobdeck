@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional local web UI for the AI Job Search workspace.
+"""Optional local web UI for the Jobdeck workspace.
 
 Serves the data produced by the slash commands (jobs, tracker, documents) and can
 launch those commands through the `claude` CLI. Standard library only; binds to
@@ -8,6 +8,7 @@ launch those commands through the `claude` CLI. Standard library only; binds to
     python3 ui/server.py [--port 8765] [--no-browser]
 """
 import argparse
+import contextlib
 import csv
 import io
 import json
@@ -17,10 +18,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 import webbrowser
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -30,12 +32,13 @@ ROOT = Path(os.environ.get("AJS_ROOT") or HERE.parent).resolve()
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 
-# report_data always comes from the real repo, never from the (possibly temporary) data root
+# the framework's own data helpers always come from the real repo, never from the (possibly temporary) data root
 sys.path.insert(0, str(HERE.parent / "tools"))
+import rank_state  # noqa: E402
 import report_data  # noqa: E402
 
 COMMANDS = {"scrape", "rank", "apply", "interview", "outcome", "upskill", "html-report", "evaluate", "custom",
-            "reply", "setup"}
+            "reply"}
 
 # --------------------------------------------------------------------------- permissions
 # WHAT CAN CLAUDE DO FROM THIS UI?
@@ -45,36 +48,58 @@ COMMANDS = {"scrape", "rank", "apply", "interview", "outcome", "upskill", "html-
 # These are therefore PER-RUN allowances, passed with --allowedTools, on top of whatever
 # .claude/settings.json already grants. Nothing here edits your settings files.
 #
-#   * --permission-mode acceptEdits auto-approves file edits inside the repo.
-#   * The tools listed below are approved for the run: reading, searching, web access,
-#     sub-agents, skills, `python tools/*` helpers, and the LaTeX compilers.
+# A job posting is untrusted text that Claude reads, so the list is narrow on purpose:
+#
+#   * --permission-mode acceptEdits auto-approves file edits inside the repo, except the
+#     places listed in DISALLOWED_TOOLS (code that would run later, outside any check).
+#   * Reading inside the repo needs no rule. `Read` is not listed because a bare tool name
+#     would also approve reading files anywhere on the computer.
+#   * Only the exact helper scripts the commands use, never `python tools/*`: a wildcard also
+#     matches `python tools/../cv/anything.py`.
+#   * /setup is not offered: Claude Code protects .claude/ (where the profile lives) and wants a
+#     person to approve those edits, which only works in a terminal.
+#   * LaTeX compiles are checked by ui/bash_guard.py, which refuses --shell-escape.
+#   * Your user-level settings and MCP servers are not loaded (set JOBDECK_USER_SETTINGS=1 to
+#     load the settings, e.g. if you sign in through an apiKeyHelper or a cloud provider).
 #   * Everything else is denied. Denied tools are listed in the UI when the run ends,
 #     so you can run that step yourself from a terminal with `claude`.
 #
 # The same list is shown in the UI (Claude tab) and in ui/README.md; keep them in sync.
+HELPER_SCRIPTS = ["salary_lookup.py"] + [f"tools/{name}.py" for name in (
+    "rank_state", "job_key", "scrape_state", "verify_pdf", "verify_layout", "robots_check",
+    "fetch_page", "posting_guard", "html_report", "story_stats")]
 ALLOWED_TOOLS = [
-    "Read", "Glob", "Grep", "WebSearch", "WebFetch", "Agent", "Task", "Skill",
-    "Bash(python tools/*)", "Bash(python3 tools/*)", "Bash(lualatex:*)", "Bash(xelatex:*)",
-    "Bash(cd cv && lualatex:*)", "Bash(cd cover_letters && xelatex:*)",
+    "WebSearch", "WebFetch", "Agent", "Task", "Skill",
+    *[f"Bash({py} {script}:*)" for py in ("python", "python3") for script in HELPER_SCRIPTS],
+    "Bash(lualatex -interaction=nonstopmode:*)", "Bash(xelatex -interaction=nonstopmode:*)",
+    "Bash(bun --version)",
 ]
+DISALLOWED_TOOLS = ["Edit(/ui/**)", "Edit(/tools/**)", "Edit(/tests/**)", "Edit(/*.py)", "Edit(/*.bat)",
+                    "Edit(/*.cmd)", "Edit(/*.exe)", "Edit(/*.ps1)"]
 PERMISSION_MODE = "acceptEdits"
+DEFAULT_MAX_USD = 15.0  # per run; override with JOBDECK_MAX_USD
 
 SESSION_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 FILE_SUFFIXES = {".pdf", ".html", ".tex", ".md", ".txt"}
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                ".css": "text/css; charset=utf-8"}
+                ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 MAX_PROFILE_BYTES = 2 * 1024 * 1024
 MAX_BODY_BYTES = 2_500_000
 URL_RE = re.compile(r"^https?://\S+$", re.I)
 RANK_OPT = r"(?:--all|--limit \d{1,3}|--top \d{1,2})"
 RANK_ARGS_RE = re.compile(rf"^{RANK_OPT}(?: {RANK_OPT})*$")
 SCRAPE_FOCUS_RE = re.compile(r"^(?:[^\W_]|[ +#\-]){1,80}$")
-SETUP_ARGS_RE = re.compile(r"^--section [a-z-]{1,30}$")
 COMPILE_RE = re.compile(r"^(cv|cover_letters)/[A-Za-z0-9][A-Za-z0-9_.\-]*\.tex$")
 PAGES_RE = re.compile(r"Output written on .*?\((\d+) pages?")
 TRACKER_STATUSES = ("drafted", "applied", "interview", "offer", "hired", "rejected", "no_response",
                     "offer_declined", "withdrawn")
+STATUS_ALIASES = {"no response": "no_response", "offer declined": "offer_declined"}  # legacy spellings
 MAX_RUNS_KEPT = 20
+COMPILE_TIMEOUT = 120
+# /outcome's follow-up rules: 10+ days quiet, at most two follow-ups
+FOLLOWUP_DAYS = 10
+MAX_FOLLOWUPS = 2
+ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 PLACEHOLDER = "[YOUR_NAME]"
 EVALUATE_PROMPT = (
     "Evaluate my fit for the job posting at this URL following "
@@ -100,20 +125,36 @@ def bucket_of(status):
     return report_data.BUCKET.get(s, "Rejected/Closed")
 
 
-def read_json(path):
+def read_seen(path):
+    """(document, seen map, problem). Accepts the flat legacy file rank_state.load_state accepts."""
+    if not path.is_file():
+        return {}, {}, None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        # NaN/Infinity are not valid JSON for the browser
+        doc = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=lambda _: None)
     except (OSError, ValueError):
-        return {}
+        return {}, {}, "jobs_unreadable"
+    seen = doc.get("seen") if isinstance(doc, dict) and "seen" in doc else doc
+    if not isinstance(seen, dict):
+        return {}, {}, "jobs_unreadable"
+    return doc, seen, None
 
 
 def load_jobs(root):
-    data = read_json(root / "job_scraper" / "seen_jobs.json")
-    seen = data.get("seen") if isinstance(data, dict) else None
+    _, seen, _ = read_seen(root / "job_scraper" / "seen_jobs.json")
+    tracked = {}  # the most recent application to the same company and role
+    for index, row in enumerate(load_tracker(root)):
+        company = rank_state.norm(row["company"])
+        if company:
+            pair = (company, rank_state.norm(row["role"]))
+            found = (to_date(row["date"]) or date.min, index, row["status"].strip() or "applied")
+            tracked[pair] = max(found, tracked.get(pair, found))
     out = []
-    for key, entry in (seen or {}).items():
+    for key, entry in seen.items():
         if isinstance(entry, dict):
-            out.append({**entry, "key": key})
+            pair = (rank_state.norm(entry.get("company")), rank_state.norm(entry.get("title")))
+            _, index, status = tracked.get(pair, (None, None, None))
+            out.append({**entry, "key": key, "tracked_status": status, "tracked_index": index})
 
     def score(e):
         try:
@@ -126,23 +167,81 @@ def load_jobs(root):
     return out
 
 
-def load_tracker(root):
+def read_tracker(root):
+    """(rows, problem). The same header rule as report_data.load, without exiting."""
     path = root / "job_search_tracker.csv"
     if not path.is_file():
-        return []
+        return [], None
     try:
         with open(path, newline="", encoding="utf-8-sig") as fh:
             reader = csv.DictReader(fh)
             reader.fieldnames = [h.strip().lower() for h in (reader.fieldnames or [])]
             rows = list(reader)
-    except (OSError, UnicodeDecodeError):
-        return []
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return [], "tracker_unreadable"
+    if not reader.fieldnames:
+        return [], None
+    if not {"company", "role", "status"} <= set(reader.fieldnames):
+        return [], "tracker_columns"
     out = []
     for r in rows:
         row = {f: (r.get(f) or "") for f in report_data.FIELDS}
         if any(v.strip() for v in row.values()):
             out.append(row)
-    return out
+    return out, None
+
+
+def load_tracker(root):
+    return read_tracker(root)[0]
+
+
+def data_warnings(root):
+    """Codes for data files that exist but cannot be read, so the UI never shows them as empty."""
+    problems = (read_seen(root / "job_scraper" / "seen_jobs.json")[2], read_tracker(root)[1])
+    return [p for p in problems if p]
+
+
+def to_date(text):
+    try:
+        return date.fromisoformat((text or "").strip())
+    except ValueError:
+        return None
+
+
+def quiet_info(row, today):
+    """(days quiet, follow-ups sent) by /outcome Step 1.3, or (None, None) when it does not apply."""
+    if bucket_of(row["status"]) not in ("Active", "Interview"):
+        return None, None
+    notes = row["notes"]
+    dates = [d for d in (to_date(x) for x in [row["date"], *ISO_DATE_RE.findall(notes)]) if d and d <= today]
+    sent = len(re.findall(r"followed up \d{4}-\d{2}-\d{2}", notes, re.I))
+    return ((today - max(dates)).days if dates else None), sent
+
+
+def archive_folders(root):
+    """{folder_name key: folder}. Normalised like report_data, so older folder namings still match."""
+    base = root / "documents" / "applications"
+    try:
+        return {report_data.folder_name(d.name, ""): d for d in sorted(base.iterdir()) if d.is_dir()}
+    except OSError:
+        return {}
+
+
+def atomic_write(path, data):
+    """Replace path in one step; on failure the original is untouched and no temp file is left."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        if isinstance(e, PermissionError):
+            raise ApiError(409, "file_locked", f"{path.name} is open in another program; close it and try again")
+        raise ApiError(500, "save_failed", f"Could not save: {e}")
 
 
 def rel(root, p):
@@ -210,14 +309,14 @@ def list_documents(root):
                 "pdf": safe_rel(root, pdf) if pdf else None,
                 "modified": iso_mtime(tex, pdf),
             })
-    rd = root / "reports"
-    if rd.is_dir():
-        for f in rd.glob("*.html"):
-            if f.is_file():
-                html = safe_rel(root, f)
-                if html:
-                    docs.append({"kind": "report", "name": f.stem, "tex": None, "pdf": None,
-                                 "html": html, "modified": iso_mtime(f)})
+    # /html-report writes reports/*.html, /upskill writes upskill/report-*.md
+    for kind, folder, pattern, field in (("report", "reports", "*.html", "html"), ("plan", "upskill", "report-*.md", "md")):
+        d = root / folder
+        for f in (d.glob(pattern) if d.is_dir() else ()):
+            path = safe_rel(root, f) if f.is_file() else None
+            if path:
+                docs.append({"kind": kind, "name": f.stem, "tex": None, "pdf": None, field: path,
+                             "modified": iso_mtime(f)})
     docs.sort(key=lambda d: d["modified"], reverse=True)
     return docs
 
@@ -265,6 +364,9 @@ def resolve_claude_bin():
     if not found:
         return None
     fp = Path(found)
+    # Windows also searches the current folder: never run a "claude" that a task left in the workspace.
+    if fp.resolve().is_relative_to(ROOT):
+        return None
     # On Windows an npm install leaves a .cmd/.ps1 shim; run the real binary it wraps instead,
     # so the prompt travels through stdin without passing through cmd.exe.
     if os.name == "nt" and fp.suffix.lower() in (".cmd", ".ps1"):
@@ -274,10 +376,30 @@ def resolve_claude_bin():
     return found
 
 
+def max_budget():
+    try:
+        value = float(os.environ.get("JOBDECK_MAX_USD", ""))
+        return value if 0 < value < 100000 else DEFAULT_MAX_USD
+    except ValueError:
+        return DEFAULT_MAX_USD
+
+
+def hook_settings():
+    """Per-run settings that put ui/bash_guard.py in front of every shell command."""
+    python, guard = Path(sys.executable).as_posix(), (HERE / "bash_guard.py").as_posix()
+    # exit code 2 blocks the call, so a guard that cannot start also blocks it
+    hook = {"type": "command", "command": f'"{python}" "{guard}" || exit 2'}
+    return json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}})
+
+
 def build_command(claude_bin, session_id=None):
     """argv for the claude process. The prompt is NEVER part of argv: it goes through stdin."""
     cmd = [claude_bin, "-p", "--output-format", "stream-json", "--verbose",
-           "--permission-mode", PERMISSION_MODE, "--allowedTools", *ALLOWED_TOOLS]
+           "--permission-mode", PERMISSION_MODE, "--settings", hook_settings(), "--strict-mcp-config",
+           "--max-budget-usd", f"{max_budget():g}"]
+    if os.environ.get("JOBDECK_USER_SETTINGS") != "1":
+        cmd += ["--setting-sources", "project,local"]
+    cmd += ["--disallowedTools", *DISALLOWED_TOOLS, "--allowedTools", *ALLOWED_TOOLS]
     if session_id:
         cmd += ["--resume", session_id]
     return cmd
@@ -305,7 +427,7 @@ def _block_text(content):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+        return " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
     return ""
 
 
@@ -333,13 +455,33 @@ def parse_line(obj):
                 for b in content
                 if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error")]
     if t == "result":
+        over_budget = "budget" in str(obj.get("subtype") or "")
         return [{
-            "kind": "done", "session_id": obj.get("session_id"), "is_error": bool(obj.get("is_error")),
+            **({"code": "over_budget"} if over_budget else {}),
+            "kind": "done", "session_id": obj.get("session_id"), "is_error": bool(obj.get("is_error")) or over_budget,
             "cost_usd": obj.get("total_cost_usd"), "duration_ms": obj.get("duration_ms"),
             "denials": [d.get("tool_name") for d in (obj.get("permission_denials") or []) if isinstance(d, dict)],
             "result": obj.get("result") or "",
         }]
     return []
+
+
+STOPPED = {"kind": "done", "is_error": True, "code": "stopped", "result": "Stopped by the user"}
+
+
+def read_history(root):
+    """Finished runs, oldest first."""
+    recs = []
+    try:
+        with open(Path(root) / "ui_data" / "runs.jsonl", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError):
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        recs.append(rec)
+    except OSError:
+        pass
+    return recs
 
 
 def utc_now():
@@ -359,6 +501,7 @@ class Run:
         self.started = utc_now()
         self.session_id = None
         self.on_done = on_done
+        self.stopping = False  # stop() was called: the exit is not an error
 
     def add(self, event):
         is_done = False
@@ -385,6 +528,42 @@ class Run:
             return list(self.events[since:]), self.finished
 
 
+def kill_with_parent(proc):
+    """Windows: put proc in a job object that dies with this server, so closing the console window
+    cannot leave a task running (and spending) with nothing to stop it. Best effort."""
+    if os.name != "nt" or not hasattr(proc, "_handle"):
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("Basic", Basic), ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        k32.AssignProcessToJobObject(job, int(proc._handle))
+        return job  # never closed: Windows closes it when the server exits
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
 class RunManager:
     def __init__(self, root):
         self.root = root
@@ -400,6 +579,32 @@ class RunManager:
         if cur.active:
             return True
         return cur.proc is not None and cur.proc.poll() is None
+
+    @contextlib.contextmanager
+    def exclusive(self):
+        """Hold off new runs while a data file is rewritten; refuse if one is already going."""
+        with self.lock:
+            if self.is_active():
+                raise ApiError(409, "busy", "A Claude task is running; wait for it to finish")
+            yield
+
+    def _finish_previous(self):
+        """claude has reported its result but not exited yet: give it a moment, then end it."""
+        cur = self.current
+        if cur is None or not cur.finished or cur.proc is None or cur.proc.poll() is not None:
+            return
+        try:
+            cur.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._terminate(cur.proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                cur.proc.wait(timeout=5)
+        cur.active = False
+
+    def shutdown(self):
+        cur = self.current
+        if cur is not None and self.is_active():
+            self.stop(cur)
 
     def record_run(self, run, done_event):
         """Append one JSON line with the outcome of a finished run to <root>/ui_data/runs.jsonl."""
@@ -429,6 +634,7 @@ class RunManager:
 
     def start(self, claude_bin, prompt, session_id, label=None, command=""):
         with self.lock:
+            self._finish_previous()
             if self.is_active():
                 raise ApiError(409, "busy", "A Claude task is already running")
             run = Run(uuid.uuid4().hex, label=(label if label is not None else prompt)[:500],
@@ -446,6 +652,7 @@ class RunManager:
             except OSError as e:
                 raise ApiError(500, "start_failed", f"Could not start claude: {e}")
             run.proc = proc
+            run.job = kill_with_parent(proc)
             run.add({"kind": "user", "text": run.label})
             self.runs[run.id] = run
             self.current = run
@@ -457,26 +664,38 @@ class RunManager:
             pass
         run.err_thread = threading.Thread(target=self._read_stderr, args=(run,), daemon=True)
         run.err_thread.start()
-        threading.Thread(target=self._read_stdout, args=(run,), daemon=True).start()
+        run.out_thread = threading.Thread(target=self._read_stdout, args=(run,), daemon=True)
+        run.out_thread.start()
+        threading.Thread(target=self._wait_exit, args=(run,), daemon=True).start()
         return run
 
     @staticmethod
     def _read_stdout(run):
-        proc = run.proc
-        for line in proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
+        for line in run.proc.stdout:
             try:
-                obj = json.loads(line)
-            except ValueError:
+                events = parse_line(json.loads(line))
+            except (ValueError, TypeError, AttributeError):  # not JSON, or a shape we do not know
                 continue
-            for ev in parse_line(obj):
+            for ev in events:
                 run.add(ev)
-        code = proc.wait()
-        run.err_thread.join(timeout=2)
-        run.add({"kind": "done", "is_error": True, "code": "process_exited", "exit_code": code,
-                 "result": f"Process exited (code {code})"})
+
+    @classmethod
+    def _wait_exit(cls, run):
+        """Close the run when claude exits, even if a process it left behind keeps the pipes open."""
+        while True:
+            try:
+                code = run.proc.wait(timeout=15)
+                break
+            except subprocess.TimeoutExpired:
+                if run.finished:  # result already delivered: do not let it linger
+                    cls._terminate(run.proc)
+        run.out_thread.join(timeout=3)
+        run.err_thread.join(timeout=1)
+        if run.stopping:
+            run.add(dict(STOPPED))
+        else:
+            run.add({"kind": "done", "is_error": True, "code": "process_exited", "exit_code": code,
+                     "result": f"Process exited (code {code})"})
         run.active = False
 
     @staticmethod
@@ -498,17 +717,36 @@ class RunManager:
             proc.terminate()
 
     def stop(self, run):
-        stopped = {"kind": "done", "is_error": True, "code": "stopped", "result": "Stopped by the user"}
         proc = run.proc
+        run.stopping = True
         if proc is not None and proc.poll() is None:
             self._terminate(proc)
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                run.add(stopped)
-                return
-        run.add(stopped)
-        run.active = False
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+        run.add(dict(STOPPED))
+        if proc is None or proc.poll() is not None:
+            run.active = False
+
+
+def run_with_timeout(cmd, cwd, timeout):
+    """(exit code, output). On timeout ends the whole process tree: a helper left behind would hold the pipe."""
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **kwargs)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        RunManager._terminate(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=5)
+        raise
+    return proc.returncode, out or ""
 
 
 def validate_run_args(command, args):
@@ -527,9 +765,6 @@ def validate_run_args(command, args):
             raise bad
     elif command == "scrape":
         if stripped and stripped != "health" and not SCRAPE_FOCUS_RE.match(stripped):
-            raise bad
-    elif command == "setup":
-        if stripped and not SETUP_ARGS_RE.match(stripped):
             raise bad
 
 
@@ -604,11 +839,17 @@ def make_server(root, port=DEFAULT_PORT, host=HOST):
     return AppServer((host, port), root)
 
 
-CSP_INDEX = "default-src 'self'; frame-src 'self'; img-src 'self' data:"
+CSP_INDEX = ("default-src 'self'; frame-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+             "form-action 'none'; frame-ancestors 'none'")
+# Reports are HTML that Claude had a hand in: no network access, no access to this page.
+CSP_REPORT = ("sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+              "img-src data:; frame-ancestors 'self'")
+STATIC_NAME_RE = re.compile(r"[A-Za-z0-9_\-]+\.(?:html|js|css|svg)")
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AJSUI"
+    timeout = 30  # a request that stalls half-way must not hold a thread for ever
     sys_version = ""
 
     def log_message(self, fmt, *args):  # keep the console quiet
@@ -634,7 +875,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, status, payload):
-        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace"),
                    "application/json; charset=utf-8")
 
     def _error(self, e):
@@ -736,7 +977,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(409, "busy", "A Claude task is running; wait for it to finish")
 
     def _allowed_dirs(self):
-        return [(self.root / d).resolve() for d in ("cv", "cover_letters", "reports", "documents/applications")]
+        return [(self.root / d).resolve() for d in ("cv", "cover_letters", "reports", "upskill",
+                                                         "documents/applications")]
 
     # ---- GET
     def _get(self, path, query):
@@ -757,6 +999,7 @@ class Handler(BaseHTTPRequestHandler):
                 "python": "{}.{}.{}".format(*sys.version_info[:3]),
                 # shown in the Claude tab ("What can Claude do from here?")
                 "permission_mode": PERMISSION_MODE, "allowed_tools": ALLOWED_TOOLS,
+                "max_budget_usd": max_budget(),
             })
         if path == "/api/overview":
             return self._json(200, self._overview())
@@ -774,8 +1017,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, profile_files(root))
         if path == "/api/profile-file":
             p = self._whitelisted(self._q(query, "id"))
-            text = p.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
-            return self._json(200, {"id": self._q(query, "id"), "content": text, "mtime": str(p.stat().st_mtime_ns)})
+            mtime = str(p.stat().st_mtime_ns)  # before reading: a write in between must look like a conflict
+            try:
+                text = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+            except UnicodeDecodeError:
+                raise ApiError(422, "not_utf8", "The file is not UTF-8 text; re-save it as UTF-8")
+            return self._json(200, {"id": self._q(query, "id"), "content": text, "mtime": mtime})
         if path == "/api/run/current":
             run = mgr.current
             if run is None:
@@ -794,11 +1041,11 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "not_found", "Not found")
 
     def _static(self, name, extra=None):
-        base = (HERE / "static").resolve()
-        try:
-            target = (base / name).resolve()
-        except (OSError, ValueError):
+        # Checked before touching the disk: on Windows, resolving "\\\\host\\x" would contact that host.
+        if not STATIC_NAME_RE.fullmatch(name):
             raise ApiError(404, "not_found", "Not found")
+        base = (HERE / "static").resolve()
+        target = (base / name).resolve()
         ctype = STATIC_TYPES.get(target.suffix.lower())
         if ctype is None or target.parent != base or not target.is_file():
             raise ApiError(404, "not_found", "Not found")
@@ -826,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
             media = "text/html; charset=utf-8"
         headers = {"Content-Disposition": "inline"}
         if suffix == ".html":
-            headers["Content-Security-Policy"] = "sandbox allow-scripts"
+            headers["Content-Security-Policy"] = CSP_REPORT
         self._send(200, target.read_bytes(), media, headers)
 
     def _overview(self):
@@ -845,6 +1092,7 @@ class Handler(BaseHTTPRequestHandler):
             by_bucket[b] = by_bucket.get(b, 0) + 1
         docs = list_documents(root)
         return {
+            "warnings": data_warnings(root),
             "jobs": {"total": len(jobs), "by_status": by_status, "by_verdict": by_verdict},
             "applications": {"total": len(rows), "by_bucket": by_bucket},
             "documents": {"cvs": sum(d["kind"] == "cv" for d in docs),
@@ -855,18 +1103,21 @@ class Handler(BaseHTTPRequestHandler):
     def _applications(self):
         root = self.root
         out = []
+        today = date.today()
+        folders = archive_folders(root)
         for i, r in enumerate(load_tracker(root)):
-            folder_rel = None
-            try:
-                folder = root / "documents" / "applications" / report_data.folder_name(r["company"], r["role"])
-                if folder.is_dir():
-                    folder_rel = safe_rel(root, folder)
-            except (OSError, ValueError):
-                pass
+            folder = folders.get(report_data.folder_name(r["company"], r["role"]))
+            folder_rel = safe_rel(root, folder) if folder else None
+            quiet, followups = quiet_info(r, today)
+            deadline = to_date(r["deadline"])
             out.append({
                 **r,
                 "index": i,
                 "bucket": bucket_of(r["status"]),
+                "days_quiet": quiet,
+                "followups": followups,
+                "followup_due": quiet is not None and quiet >= FOLLOWUP_DAYS and followups < MAX_FOLLOWUPS,
+                "deadline_days": (deadline - today).days if deadline else None,
                 "folder": folder_rel,
                 "cv_pdf": find_pdf(root, r["cv_file"]),
                 "cover_pdf": find_pdf(root, r["cover_letter_file"]),
@@ -897,18 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def _runs_history(self):
-        recs = []
-        try:
-            with open(self.root / "ui_data" / "runs.jsonl", encoding="utf-8") as fh:
-                for line in fh:
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(r, dict):
-                        recs.append(r)
-        except OSError:
-            pass
+        recs = read_history(self.root)
         total = sum(r["cost_usd"] for r in recs
                     if isinstance(r.get("cost_usd"), (int, float)) and not isinstance(r.get("cost_usd"), bool))
         return {"runs": recs[-50:][::-1], "total_cost_usd": round(total, 6)}
@@ -943,7 +1183,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 for ev in events:
                     chunk = f"id: {idx}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.write(chunk.encode("utf-8", "replace"))
                     self.wfile.flush()
                     idx += 1
                     if ev["kind"] == "done":
@@ -1003,24 +1243,21 @@ class Handler(BaseHTTPRequestHandler):
         status = get_str(body, "status")
         if status not in ("skipped", "new"):
             raise ApiError(400, "invalid_status", "Invalid status")
-        self._refuse_if_running()
         path = self.root / "job_scraper" / "seen_jobs.json"
         nf = ApiError(404, "not_found", "Job not found")
-        with self.server.file_lock:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+        with self.server.manager.exclusive(), self.server.file_lock:
+            doc, seen, problem = read_seen(path)
+            entry = seen.get(key)
+            if problem or not isinstance(entry, dict):
                 raise nf
-            seen = data.get("seen") if isinstance(data, dict) else None
-            if not isinstance(seen, dict) or not isinstance(seen.get(key), dict):
-                raise nf
-            seen[key]["status"] = status
-            tmp = path.with_name("seen_jobs.json.tmp")
-            try:
-                tmp.write_bytes((json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
-                os.replace(tmp, path)
-            except OSError as e:
-                raise ApiError(500, "save_failed", f"Could not save: {e}")
+            old = entry.get("status")
+            if status == "skipped":
+                if old != "skipped":
+                    entry["ui_prev_status"] = old
+            else:  # restore: back to what it was, so /rank does not pay to score it again
+                status = entry.pop("ui_prev_status", None) or ("ranked" if entry.get("rank_score") is not None else "new")
+            entry["status"] = status
+            atomic_write(path, (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
         return {"ok": True, "status": status}
 
     def _compile(self, body):
@@ -1042,14 +1279,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(409, "compile_busy", "A compilation is already running")
         engine = "lualatex" if folder_name == "cv" else "xelatex"
         try:
-            kwargs = {}
-            if os.name == "nt":
-                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
             try:
-                proc = subprocess.run(
-                    [engine, "-interaction=nonstopmode", "-halt-on-error", name], cwd=str(folder),
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-                    stdin=subprocess.DEVNULL, **kwargs)
+                code, stdout = run_with_timeout(
+                    [engine, "-interaction=nonstopmode", "-halt-on-error", name], folder, COMPILE_TIMEOUT)
             except FileNotFoundError:
                 raise ApiError(500, "latex_missing", "lualatex/xelatex not found. Install a TeX distribution.")
             except subprocess.TimeoutExpired:
@@ -1057,9 +1289,8 @@ class Handler(BaseHTTPRequestHandler):
                         "log_tail": "The compilation exceeded 120 s and was cancelled."}
         finally:
             lock.release()
-        stdout = proc.stdout or ""
         m = PAGES_RE.search(stdout)
-        return {"ok": proc.returncode == 0, "pages": int(m.group(1)) if m else None,
+        return {"ok": code == 0, "pages": int(m.group(1)) if m else None,
                 "log_tail": "\n".join(stdout.splitlines()[-40:])}
 
     # ---- PUT
@@ -1071,20 +1302,28 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "not_found", "Not found")
 
     def _application_update(self, body):
+        """Change a row's status and/or append a note, by /outcome Step 4's rules for the tracker."""
         index = get_int(body, "index")
-        date = get_str(body, "date", default="")
-        company = get_str(body, "company", default="")
-        role = get_str(body, "role", default="")
-        status = get_str(body, "status").strip().lower()
+        ident = tuple(get_str(body, k, default="").strip() for k in ("date", "company", "role"))
+        status = get_str(body, "status", default=None, nullable=True)
+        prev_status = get_str(body, "prev_status", default=None, nullable=True)
         note = get_str(body, "note", default=None, max_len=2000, nullable=True)
-        if status not in TRACKER_STATUSES:
-            raise ApiError(400, "invalid_status", "Invalid status")
-        self._refuse_if_running()
+        if status is not None:
+            status = status.strip().lower()
+            status = STATUS_ALIASES.get(status, status)
+            if status not in TRACKER_STATUSES:
+                raise ApiError(400, "invalid_status", "Invalid status")
+        # the tracker never holds a quoted field: no commas, double quotes or line breaks in a note
+        clean = strip_control(re.sub(r"\s+", " ", note or "")).replace('"', "'")
+        clean = re.sub(r"\s*,\s*", " - ", clean).strip()[:300]
+        if status is None and not clean:
+            raise _bad("Nothing to change")
         path = self.root / "job_search_tracker.csv"
         stale = ApiError(409, "stale", "The tracker has changed; reload")
-        with self.server.file_lock:
+        with self.server.manager.exclusive(), self.server.file_lock:
             if not path.is_file():
                 raise stale
+            mtime = path.stat().st_mtime_ns
             try:
                 rows, bom, crlf = read_tracker_raw(path)
             except (OSError, UnicodeDecodeError, csv.Error):
@@ -1092,8 +1331,8 @@ class Handler(BaseHTTPRequestHandler):
             if not rows:
                 raise stale
             header = [h.strip().lower() for h in rows[0]]
-            if "status" not in header:
-                raise ApiError(500, "read_failed", "The tracker CSV has no status column")
+            if "status" not in header or (clean and "notes" not in header):
+                raise ApiError(500, "read_failed", "The tracker CSV has no status or notes column")
             col = {h: i for i, h in enumerate(header)}
             width = len(rows[0])
 
@@ -1102,30 +1341,33 @@ class Handler(BaseHTTPRequestHandler):
                 return row[i].strip() if i is not None and i < len(row) else ""
 
             data_pos = [pos for pos, row in enumerate(rows[1:], 1)
-                        if any(field(row, f).strip() for f in report_data.FIELDS)]
+                        if any(field(row, f) for f in report_data.FIELDS)]
             if not 0 <= index < len(data_pos):
                 raise stale
             row = rows[data_pos[index]]
-            if (field(row, "date"), field(row, "company"), field(row, "role")) != \
-                    (date.strip(), company.strip(), role.strip()):
+            old = field(row, "status")
+            if tuple(field(row, k) for k in ("date", "company", "role")) != ident or \
+                    (prev_status is not None and prev_status.strip() != old):
                 raise stale
-            row.extend([""] * (width - len(row)))
-            row[col["status"]] = status
-            clean = strip_control(note or "").strip()[:300]
-            if clean and "notes" in col:
-                entry = datetime.now().strftime("%Y-%m-%d") + " " + clean
-                old = row[col["notes"]].strip()
-                row[col["notes"]] = (old + "; " + entry) if old else entry
             for r in rows[1:]:
                 r.extend([""] * (width - len(r)))
-            tmp = path.with_name(path.name + ".tmp")
-            try:
-                with open(tmp, "w", newline="", encoding="utf-8-sig" if bom else "utf-8") as fh:
-                    csv.writer(fh, lineterminator="\r\n" if crlf else "\n").writerows(rows)
-                os.replace(tmp, path)
-            except OSError as e:
-                raise ApiError(500, "save_failed", f"Could not save: {e}")
-        return {"ok": True}
+            today = date.today().isoformat()
+            dated = False
+            if status is not None and status != old.lower():
+                row[col["status"]] = status
+                # a drafted row carries the draft date; once sent, the clocks count from the sending date
+                if old.lower() == "drafted" and "date" in col:
+                    row[col["date"]] = today
+                    dated = True
+            if clean:
+                notes = row[col["notes"]].strip()
+                row[col["notes"]] = (notes + "; " if notes else "") + today + " " + clean
+            buf = io.StringIO(newline="")
+            csv.writer(buf, lineterminator="\r\n" if crlf else "\n").writerows(rows)
+            if path.stat().st_mtime_ns != mtime:  # something else wrote it meanwhile
+                raise stale
+            atomic_write(path, buf.getvalue().encode("utf-8-sig" if bom else "utf-8"))
+        return {"ok": True, "date_updated": today if dated else None}
 
     def _profile_put(self, body):
         file_id = get_str(body, "id")
@@ -1141,12 +1383,12 @@ class Handler(BaseHTTPRequestHandler):
         text = content.replace("\r\n", "\n")
         if crlf:
             text = text.replace("\n", "\r\n")
-        p.write_bytes(text.encode("utf-8"))
+        atomic_write(p, text.encode("utf-8"))
         return {"ok": True, "mtime": str(p.stat().st_mtime_ns)}
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Optional local web UI for AI Job Search (127.0.0.1 only).")
+    ap = argparse.ArgumentParser(description="Optional local web UI for Jobdeck (127.0.0.1 only).")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to listen on (default {DEFAULT_PORT})")
     ap.add_argument("--no-browser", action="store_true", help="do not open the browser automatically")
     args = ap.parse_args(argv)
@@ -1161,17 +1403,24 @@ def main(argv=None):
               file=sys.stderr)
         return 1
     url = f"http://{HOST}:{server.server_address[1]}"
-    print(f"AI Job Search UI running at {url} (Ctrl+C to stop)", flush=True)
+    print(f"Jobdeck running at {url} (Ctrl+C to stop)", flush=True)
     if not args.no_browser:
         try:
             webbrowser.open(url)
         except Exception:  # no browser available: the URL is printed above
             pass
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        server.manager.shutdown()  # never leave a task running with nothing to stop it
         server.server_close()
     return 0
 

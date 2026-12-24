@@ -3,13 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AI Job Search</title>
+  <meta name="color-scheme" content="light dark">
+  <title>Jobdeck</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <aside class="sidebar">
+  <a class="skip-link" href="#main-content" id="skip-link" data-i18n="common.skip">Skip to content</a>
+  <header class="sidebar">
     <div class="brand">
-      <h1>AI Job Search</h1>
+      <h1>Jobdeck</h1>
       <div id="profile-name" class="muted"></div>
     </div>
     <nav id="nav" data-i18n-aria="nav.label">
@@ -27,9 +30,10 @@
         <option value="es">Espa&ntilde;ol</option>
       </select>
     </div>
-  </aside>
+  </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
+    <div id="banner" role="alert"></div>
     <section id="tab-home" class="tab"></section>
     <section id="tab-jobs" class="tab"></section>
     <section id="tab-applications" class="tab"></section>
@@ -38,7 +42,7 @@
     <section id="tab-claude" class="tab"></section>
   </main>
 
-  <div id="toast" class="toast hidden" role="status"></div>
+  <div id="toast" class="toast empty-toast" role="status"></div>
   <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
 </body>
