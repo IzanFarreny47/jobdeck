@@ -19,7 +19,7 @@ python3 ui/server.py   # Windows: double-click ui/start.bat
 
 A small local page launches the workflow commands and shows the files they write: jobs, applications, documents, your profile, and a live Claude console with run costs. It uses only the Python standard library, listens on `127.0.0.1` only, and comes in English and Spanish.
 
-It needs Python 3.10+ and the Claude Code CLI; compiling PDFs from it needs the TeX setup from [SETUP.md](SETUP.md). Each run uses your Claude plan or API credits. Details, the permission list, and the security model are in [ui/README.md](ui/README.md).
+It needs Python 3.10+ and the Claude Code CLI; compiling PDFs from it needs the TeX setup from [SETUP.md](SETUP.md). Each run counts against your Claude plan's usage limits (or your API credits). Details, the permission list, and the security model are in [ui/README.md](ui/README.md).
 
 ## What this is
 

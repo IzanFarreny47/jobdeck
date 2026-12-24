@@ -77,7 +77,7 @@ ALLOWED_TOOLS = [
 DISALLOWED_TOOLS = ["Edit(/ui/**)", "Edit(/tools/**)", "Edit(/tests/**)", "Edit(/*.py)", "Edit(/*.bat)",
                     "Edit(/*.cmd)", "Edit(/*.exe)", "Edit(/*.ps1)"]
 PERMISSION_MODE = "acceptEdits"
-DEFAULT_MAX_USD = 15.0  # per run; override with JOBDECK_MAX_USD
+DEFAULT_MAX_USD = 5.0  # per run, estimated at API prices; override with JOBDECK_MAX_USD
 
 SESSION_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 FILE_SUFFIXES = {".pdf", ".html", ".tex", ".md", ".txt"}

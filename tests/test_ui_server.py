@@ -446,7 +446,7 @@ class RunApi(UIServerCase):
         self.assertEqual(cmd[i + 1:], server.ALLOWED_TOOLS)
         self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "project,local")
         self.assertIn("--strict-mcp-config", cmd)
-        self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "15")
+        self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "5")
         self.assertIn("bash_guard.py", cmd[cmd.index("--settings") + 1])
         j = cmd.index("--disallowedTools")
         self.assertEqual(cmd[j + 1:i], server.DISALLOWED_TOOLS)
@@ -471,7 +471,7 @@ class RunApi(UIServerCase):
         self.assertIn("Edit(/ui/**)", server.DISALLOWED_TOOLS)
 
     def test_budget_override(self):
-        for value, expected in (("3.5", 3.5), ("", 15.0), ("nope", 15.0), ("-1", 15.0), ("nan", 15.0)):
+        for value, expected in (("3.5", 3.5), ("", 5.0), ("nope", 5.0), ("-1", 5.0), ("nan", 5.0)):
             with mock.patch.dict(os.environ, {"JOBDECK_MAX_USD": value}):
                 self.assertEqual(server.max_budget(), expected, value)
 

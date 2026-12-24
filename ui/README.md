@@ -38,7 +38,7 @@ The UI runs `claude -p` (non-interactive), which cannot stop to ask you for appr
   - `python` / `python3` with `salary_lookup.py` and these exact `tools/` scripts: `rank_state`, `job_key`, `scrape_state`, `verify_pdf`, `verify_layout`, `robots_check`, `fetch_page`, `posting_guard`, `html_report`, `story_stats`.
   - `lualatex` and `xelatex` with `-interaction=nonstopmode`. `ui/bash_guard.py`, a hook that runs before every shell command, refuses any other flag (`--shell-escape` would let a document run programs).
   - `bun --version`.
-- `--max-budget-usd 15`: a task that reaches this cost stops. Change it with the `JOBDECK_MAX_USD` environment variable.
+- `--max-budget-usd 5`: a task stops when its estimated usage reaches this amount (see Costs). Change it with the `JOBDECK_MAX_USD` environment variable.
 - `--setting-sources project,local` and `--strict-mcp-config`: your user-level settings and MCP servers are not loaded. If you sign in through an `apiKeyHelper` or a cloud provider configured in your user settings, set `JOBDECK_USER_SETTINGS=1`.
 
 Anything else is denied, and the Claude tab lists what was denied when the task ends. That includes `/setup`, custom templates with another compiler, and job-portal CLIs you install: run those steps from a terminal with `claude` in the repo folder, or add an exact rule to `.claude/settings.local.json`. The lists live in `ALLOWED_TOOLS` and `DISALLOWED_TOOLS` in `ui/server.py`.
@@ -54,7 +54,9 @@ Anything else is denied, and the Claude tab lists what was denied when the task 
 
 ## Costs
 
-Each task is a real Claude run and uses your Claude plan or API credits. The History in the Claude tab (and the Home tab) shows the cost of each finished run and the total.
+Each task is a real Claude run. With a Pro or Max plan it counts against your plan's usage limits and is not charged per task (unless you have enabled extra usage and go past those limits). With an API key it uses your credits.
+
+The amounts shown in the Home and Claude tabs are Claude Code's own estimate: tokens used, at API prices. The limit per task is measured the same way. It is a brake for a task that gets stuck; a long one, such as preparing documents with a large model, can also reach it. Send a message to continue the conversation, or raise the limit with `JOBDECK_MAX_USD`.
 
 ## Data it writes
 

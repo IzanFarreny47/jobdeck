@@ -957,7 +957,7 @@ function renderEvent(ev) {
         const s = Math.round(ev.duration_ms / 1000);
         parts.push(s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`);
       }
-      if (typeof ev.cost_usd === "number") parts.push(money(ev.cost_usd));
+      if (typeof ev.cost_usd === "number") parts.push("≈ " + money(ev.cost_usd));
       logEl.append(el("div", { class: "footer-done" }, parts.join(" · ") + " ", ev.is_error ? null : nextButton(con.command)));
       if (ev.denials && ev.denials.length) {
         logEl.append(el("div", { class: "notice", text: t("console.denied", { tools: [...new Set(ev.denials)].join(", ") }) }));
