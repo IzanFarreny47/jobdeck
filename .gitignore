@@ -35,6 +35,16 @@ linkedin_Profile.pdf
 # fetching service; the .env holding it must never be committed.
 .env
 .env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*client_secret*.json
+*token.json
+
+# Extra private texts that tools/private_data_guard.py must never let through
+.private-terms
 
 # Personal photos and signatures
 *.jpg

@@ -7,7 +7,8 @@ const EMPTY_OVERVIEW = {
   warnings: [], jobs: { total: 0, by_status: {}, by_verdict: {} }, applications: { total: 0, by_bucket: {} },
   documents: { cvs: 0, cover_letters: 0 }, profile_name: "",
 };
-const data = { overview: EMPTY_OVERVIEW, jobs: [], apps: [], docs: [], runs: { runs: [], total_cost_usd: 0 }, health: null };
+const data = { overview: EMPTY_OVERVIEW, jobs: [], apps: [], docs: [], runs: { runs: [], total_cost_usd: 0 }, health: null,
+  mail: { last_check: null, apps: {}, proposals: [], unassigned: [] } };
 const BUCKETS = ["Drafted", "Active", "Interview", "Offer", "Hired", "Rejected/Closed"];
 const STATUSES = ["drafted", "applied", "interview", "offer", "hired", "rejected", "no_response", "offer_declined", "withdrawn"];
 const JOB_STATUSES = ["new", "skipped", "ranked", "expired", "unreachable"];
@@ -292,7 +293,7 @@ let refreshSeq = 0;
 async function refreshData() {
   const seq = ++refreshSeq;
   const parts = [["overview", "/api/overview"], ["jobs", "/api/jobs"], ["apps", "/api/applications"],
-    ["docs", "/api/documents"], ["runs", "/api/runs"], ["health", "/api/health"]];
+    ["docs", "/api/documents"], ["runs", "/api/runs"], ["health", "/api/health"], ["mail", "/api/mail"]];
   const results = await Promise.allSettled(parts.map(([, url]) => api("GET", url)));
   if (seq !== refreshSeq) return;  // a newer refresh is on its way
   let failed = null;
@@ -363,6 +364,8 @@ const openForApplying = (j) => !j.tracked_status && !["skipped", "expired"].incl
 
 function nextSteps() {
   const items = [];
+  const mail = data.mail.proposals.length + data.mail.unassigned.length;
+  if (mail) items.push({ text: t(mail === 1 ? "next.mail_one" : "next.mail", { n: mail }), urgent: true, go: () => goTo("applications", "mail-box") });
   const app = (a, text, urgent) => items.push({ text, urgent, go: () => goTo("applications", "app-" + a.index) });
   const by = (bucket) => data.apps.filter((a) => a.bucket === bucket);
   for (const a of by("Offer")) app(a, t("next.offer", { company: a.company }), true);
@@ -677,9 +680,104 @@ function statusEditor(a) {
   return el("div", { class: "status-edit" }, sel, save);
 }
 
+// ---- mail of each application (found by the read-only Gmail task, see ui/mail_sync.py)
+const mailSkipped = new Set();  // found applications the user unticked, kept across re-renders
+const mailNames = {};           // company and role typed for a message that did not name them
+const signalLabel = (s) => known("signal.", s);
+const gmailLink = (m) => extLink("https://mail.google.com/mail/#all/" + encodeURIComponent(m.id), t("mail.open"), "link");
+
+async function mailAction(body, done) {
+  try {
+    const r = await api("POST", "/api/mail", body);
+    if (done) toast(typeof done === "function" ? done(r) : done, null,
+      body.action === "ignore" ? { text: t("common.undo"), onclick: () => mailAction({ action: "restore", ids: body.ids }) } : null);
+  } catch (e) { toast(errMsg(e), true); }
+  await refreshData();
+}
+
+function mailLine(m, extra) {
+  return el("li", {}, el("div", {}, el("span", { class: "muted nowrap", text: fmtDay(m.date) }), " ", el("strong", { text: signalLabel(m.signal) }), " · ", m.subject),
+    el("div", { class: "muted" }, m.summary ? m.summary + " " : "", t("mail.from", { name: m.from }), " · ", gmailLink(m), extra ? [" · ", extra] : null));
+}
+
+// The evolution of one application: sent, every email about it, and where it stands now.
+function timeline(a) {
+  const mail = data.mail.apps[a.index];
+  if (!mail) return null;
+  const last = mail[mail.length - 1];
+  const start = a.bucket !== "Drafted" && a.date && a.date <= mail[0].date
+    ? el("li", {}, el("span", { class: "muted nowrap", text: fmtDay(a.date) }), " ", el("strong", { text: t("mail.sent") })) : null;
+  return el("details", { class: "small-text mail-line", open: openTimelines.has(appId(a)),
+    ontoggle: (e) => { if (e.target.open) openTimelines.add(appId(a)); else openTimelines.delete(appId(a)); } },
+    el("summary", { "data-key": "mail-line-" + a.index, text: t(mail.length === 1 ? "mail.count_one" : "mail.count", { n: mail.length, signal: signalLabel(last.signal), date: fmtDay(last.date) }) }),
+    el("ol", { class: "timeline" }, start, mail.map((m) => mailLine(m, button(t("mail.detach"), () => mailAction({ action: "detach", ids: [m.id] }, t("mail.detached")), "linklike")))));
+}
+const openTimelines = new Set();
+
+function mailProposals() {
+  return data.mail.proposals.map((p) => {
+    const a = data.apps[p.index];
+    const m = (data.mail.apps[p.index] || []).find((x) => x.id === p.id);
+    if (!a || !m) return null;
+    return el("li", {}, el("div", {}, el("strong", { text: a.company }), " · " + a.role + ": ", statusLabel(String(a.status).toLowerCase()), " → ", el("strong", { text: statusLabel(p.status) })),
+      el("div", { class: "muted" }, fmtDay(m.date) + " · " + (m.summary || m.subject) + " ", gmailLink(m)),
+      el("div", { class: "row-actions" },
+        button(t("mail.accept", { status: statusLabel(p.status) }), () => mailAction({ action: "accept", ids: [p.id], status: p.status }, t("apps.status_updated")), "primary small", { "data-key": "mail-yes-" + p.id }),
+        button(t("mail.keep"), () => mailAction({ action: "dismiss", ids: [p.id] }), "small")));
+  });
+}
+
+function mailFound() {
+  const groups = data.mail.unassigned;
+  if (!groups.length) return null;
+  const idOf = (g) => g.messages[0].id;
+  const ids = (g) => g.messages.map((m) => m.id);
+  const nameOf = (g, k) => cleanText((mailNames[idOf(g)] || {})[k] || g[k]);
+  const ready = (g) => nameOf(g, "company") && nameOf(g, "role") && !mailSkipped.has(idOf(g));
+  const create = button("", () => mailAction({ action: "create",
+    groups: groups.filter(ready).map((g) => ({ ids: ids(g), company: nameOf(g, "company"), role: nameOf(g, "role") })) },
+    (r) => t(r.created === 1 ? "mail.created_one" : "mail.created", { n: r.created })), "primary", { "data-key": "mail-create" });
+  const count = () => {
+    const n = groups.filter(ready).length;
+    create.textContent = t(n === 1 ? "mail.create_one" : "mail.create", { n });
+    create.disabled = !n;
+  };
+  const rows = groups.map((g) => {
+    const id = idOf(g);
+    const cb = el("input", { type: "checkbox", "data-key": "mail-cb-" + id, "aria-label": t("mail.include", { name: g.company || g.messages[0].subject }),
+      onchange: () => { if (cb.checked) mailSkipped.delete(id); else mailSkipped.add(id); count(); } });
+    cb.checked = !mailSkipped.has(id);
+    const input = (k, label) => el("input", { type: "text", maxlength: "80", placeholder: label, "aria-label": label, "data-key": `mail-${k}-${id}`,
+      value: (mailNames[id] || {})[k] || "", oninput: (e) => { mailNames[id] = { ...mailNames[id], [k]: e.target.value }; count(); } });
+    const pick = data.apps.length ? el("select", { "data-key": "mail-to-" + id, "aria-label": t("mail.assign"), onchange: (e) => {
+      const a = data.apps[Number(e.target.value)];
+      if (a) mailAction({ action: "assign", ids: ids(g), index: a.index, company: a.company, role: a.role }, t("mail.assigned", { company: a.company }));
+    } }, el("option", { value: "", text: t("mail.assign") }), data.apps.map((a) => el("option", { value: String(a.index), text: a.company + " · " + a.role }))) : null;
+    return el("li", {}, el("div", { class: "found-head" }, cb,
+      el("div", { class: "grow" }, g.company ? el("strong", { text: g.company }) : input("company", t("mail.company")), " ", g.role ? el("span", { text: g.role }) : input("role", t("mail.role"))),
+      el("span", { class: "chip c-info", text: statusLabel(g.status) }), pick,
+      button(t("mail.ignore"), () => mailAction({ action: "ignore", ids: ids(g) }, t("mail.ignored")), "small", { "aria-label": t("mail.ignore") + ": " + (g.company || g.messages[0].subject) })),
+      !g.company || !g.role ? el("ol", { class: "timeline small-text" }, g.messages.map((m) => mailLine(m)))
+        : el("details", { class: "small-text" }, el("summary", { text: t(g.messages.length === 1 ? "mail.n_one" : "mail.n", { n: g.messages.length }) }),
+        el("ol", { class: "timeline" }, g.messages.map((m) => mailLine(m)))));
+  });
+  count();
+  return [el("h3", { text: t("mail.found_title") }), el("p", { class: "muted", text: t("mail.found_hint") }), el("ul", { class: "mail-list" }, rows), create];
+}
+
+function mailBox() {
+  const proposals = mailProposals().filter(Boolean);
+  const found = mailFound();
+  if (!proposals.length && !found) return null;
+  return el("section", { class: "card mail-box", tabindex: "-1", "data-key": "mail-box", "aria-label": t("mail.title") },
+    proposals.length ? [el("h3", { text: t("mail.title") }), el("ul", { class: "mail-list" }, proposals)] : null, found);
+}
+
 function renderApplications() {
   const root = clear($("tab-applications"));
-  root.append(el("h2", { text: t("nav.applications") }));
+  add(root, el("h2", { text: t("nav.applications") }), el("div", { class: "filters" },
+    paidButton(t("mail.check"), "mail", getLang, "", { "data-key": "mail-check" }),
+    el("span", { class: "muted", text: data.mail.last_check ? t("mail.last", { date: fmtDay(data.mail.last_check) }) : t("mail.hint") })), mailBox());
   if (!data.apps.length) {
     root.append(el("div", { class: "empty" }, el("p", { text: t("apps.empty") }),
       el("a", { class: "btn primary", href: data.jobs.length ? "#jobs" : "#home", text: data.jobs.length ? t("apps.see_jobs") : t("nav.home") })));
@@ -696,7 +794,8 @@ function renderApplications() {
       el("td", {}, el("strong", { text: a.role }), el("div", { text: a.company }),
         a.contact_person ? el("div", { class: "muted small-text", text: t("apps.contact", { name: a.contact_person }) }) : null,
         notes.length === 1 ? el("div", { class: "muted small-text", text: notes[0] }) : null,
-        notes.length > 1 ? el("details", { class: "small-text" }, el("summary", { text: notes[notes.length - 1] }), notesList(a.notes)) : null),
+        notes.length > 1 ? el("details", { class: "small-text" }, el("summary", { text: notes[notes.length - 1] }), notesList(a.notes)) : null,
+        timeline(a)),
       el("td", {}, statusEditor(a),
         a.followup_due ? el("div", { class: "chips" }, chip(t("apps.quiet", { n: a.days_quiet }), "c-warn", t("apps.quiet_title"))) : null),
       el("td", {}, ["Drafted", "Active"].includes(a.bucket) ? deadlineCell(a.deadline) : fmtDay(a.deadline)),
@@ -927,7 +1026,7 @@ function technicalLine(cls, text) {
 }
 function nextButton(command) {
   const target = { scrape: "jobs", rank: "jobs", apply: "documents", "html-report": "documents", upskill: "documents",
-    outcome: "applications" }[command];
+    outcome: "applications", mail: "applications" }[command];
   return target ? el("a", { class: "btn small", href: "#" + target, text: t("console.see_" + target) }) : null;
 }
 
@@ -953,6 +1052,7 @@ function renderEvent(ev) {
         if (ev.code && hasMessage("done." + ev.code)) parts[0] = t("done." + ev.code, { n: ev.exit_code });
         else if (ev.result) parts.push(ev.result);
       }
+      if (typeof ev.mail_new === "number") parts.push(t(ev.mail_new === 1 ? "mail.found_one" : "mail.found", { n: ev.mail_new }));
       if (typeof ev.duration_ms === "number") {
         const s = Math.round(ev.duration_ms / 1000);
         parts.push(s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`);

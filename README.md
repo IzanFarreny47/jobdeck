@@ -73,6 +73,14 @@ gh repo set-default <your-github-username>/my-job-search
 > [!IMPORTANT]
 > **A fork of a public repo is always public**, and `/setup` (step 3 below) writes your personal data (name, contact details, employment history, salary expectations) into **tracked** files. Fork only to contribute. Updates work the same way from a private copy; see [SETUP.md section 8](SETUP.md#8-pulling-upstream-updates-into-your-fork).
 
+**Keep your data out of git.** Run this once per clone, before `/setup`:
+
+```bash
+python3 tools/private_data_guard.py --install
+```
+
+Git then ignores your edits to the profile files, and refuses any commit or push that contains personal data or credentials (contact details, tracker, CVs, mail, tokens, passwords).
+
 ### 2. Add job portals for your market (optional)
 
 AI Job Search ships no job-board CLIs; without one, `/scrape` searches with WebSearch. Pick your boards in [community-portals](https://github.com/ai-job-search-dev/community-portals) (`portals/<country>/`, or `portals/global/` for LinkedIn and multi-market boards), and ask your agent, swapping in your board's folder:

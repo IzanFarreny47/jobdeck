@@ -924,5 +924,148 @@ class Entrypoint(unittest.TestCase):
             server.main(["--host", "0.0.0.0", "--no-browser"])
 
 
+def msg(**kw):
+    return {"id": "m000001", "date": "2026-02-03", "from": "HR", "subject": "Hello", "company": "Acme", "role": "Data Analyst",
+            "signal": "interview", "summary": "s", "application": None, **kw}
+
+
+class Mail(UIServerCase):
+    def save(self, *messages, **output):
+        _, on_output = server.Handler._mail_task(types.SimpleNamespace(
+            root=self.root, _mail_store=lambda: server.mail_sync.load(self.root),
+            _mail_save=lambda s: server.Handler._mail_save(types.SimpleNamespace(root=self.root), s)), "en")
+        return on_output({"gmail_available": True, "messages": list(messages), **output})
+
+    def post(self, body):
+        status, _, data = self.request("POST", "/api/mail", body, AJS)
+        return status, json.loads(data)
+
+    def tracker(self):
+        return (self.root / "job_search_tracker.csv").read_text(encoding="utf-8").splitlines()
+
+    def test_command_can_only_read_mail(self):
+        cmd = server.mail_sync.command("claude", 5)
+        self.assertEqual(cmd[cmd.index("--tools") + 1:],
+                         ["ToolSearch", "--allowedTools", "ToolSearch", *server.mail_sync.READ_TOOLS])
+        self.assertEqual({t.rsplit("__", 1)[1] for t in server.mail_sync.READ_TOOLS},
+                         {"search_threads", "get_thread", "get_message", "list_labels"})
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertNotIn("acceptEdits", cmd)
+
+    def test_match_propose_accept(self):
+        self.assertEqual(self.save(msg(application=0, subject='Interview, "tech"')), {"mail_new": 1})
+        self.assertEqual(self.save(msg(application=0)), {"mail_new": 0})
+        mail = self.get_json("/api/mail")[1]
+        self.assertEqual(mail["proposals"], [{"id": "m000001", "status": "interview", "index": 0}])
+        self.assertIn(",applied,", self.tracker()[1])  # nothing changes by itself
+        self.assertEqual(self.post({"action": "accept", "ids": ["m000001"], "status": "offer"})[0], 409)
+        self.assertEqual(self.post({"action": "accept", "ids": ["m000001"], "status": "interview"})[0], 200)
+        self.assertIn(",interview,", self.tracker()[1])
+        self.assertIn("2026-02-03 interview: Interview - 'tech'", self.tracker()[1])
+        mail = self.get_json("/api/mail")[1]
+        self.assertEqual((mail["proposals"], len(mail["apps"]["0"])), ([], 1))
+
+    def test_unassigned_grouped_created_and_dated(self):
+        self.save(msg(id="a00001", company="New, Co", role="Dev (12345)", signal="ack", date="2026-01-05"),
+                  msg(id="a00002", company="New, Co", role="Dev", signal="rejection", date="2026-01-20"),
+                  msg(id="a00003", company="Other", role="", signal="info"))
+        groups = self.get_json("/api/mail")[1]["unassigned"]
+        self.assertEqual([(g["company"], len(g["messages"]), g["status"]) for g in groups],
+                         [("Other", 1, "applied"), ("New, Co", 2, "rejected")])
+        body = {"action": "create", "groups": [{"ids": ["a00001", "a00002"], "company": "New, Co", "role": "Dev"}]}
+        self.assertEqual(self.post(body), (200, {"ok": True, "created": 1}))
+        self.assertTrue(self.tracker()[3].startswith("2026-01-05,New - Co,,Dev,,,rejected,"))
+        self.assertEqual(self.post(body)[0], 409)  # not twice
+        mail = self.get_json("/api/mail")[1]
+        self.assertEqual((len(mail["apps"]["2"]), len(mail["unassigned"]), mail["proposals"]), (2, 1, []))
+
+    def test_create_without_a_tracker(self):
+        (self.root / "job_search_tracker.csv").unlink()
+        self.save(msg())
+        self.assertEqual(self.post({"action": "create", "groups": [{"ids": ["m000001"], "company": "Acme", "role": "X"}]})[0], 200)
+        self.assertEqual(self.tracker()[0], HEADER)
+        self.assertEqual(self.get_json("/api/applications")[1][0]["status"], "interview")
+
+    def test_assign_detach_ignore_restore(self):
+        self.save(msg(company="Beta", role="Unclear"))
+        ids = {"ids": ["m000001"]}
+        self.assertEqual(self.post({"action": "assign", "index": 1, "company": "Wrong", "role": "Dev", **ids})[0], 409)
+        self.assertEqual(self.post({"action": "assign", "index": 1, "company": "Beta", "role": "Dev", **ids})[0], 200)
+        mail = self.get_json("/api/mail")[1]
+        self.assertEqual((list(mail["apps"]), mail["proposals"]), (["1"], []))  # rejected is final
+        for action, left in (("detach", 1), ("ignore", 0), ("restore", 1)):
+            self.assertEqual(self.post({"action": action, **ids})[0], 200)
+            self.assertEqual(len(self.get_json("/api/mail")[1]["unassigned"]), left, action)
+        for bad in ({"action": "nope", **ids}, {"action": "ignore", "ids": []}, {"action": "ignore", "ids": [1]}):
+            self.assertEqual(self.post(bad)[0], 422)
+        self.assertEqual(self.post({"action": "ignore", "ids": ["gone01"]})[0], 409)
+
+    def test_untrusted_output_is_cleaned(self):
+        self.save(msg(id="../../x"), msg(id="b00001", date="soon"), msg(id="b00002", signal="hired"), "junk",
+                  msg(id="b00003", application=99, subject="a\nb\x07" + "z" * 900), msg(id="b00004", application=True))
+        store = server.mail_sync.load(self.root)["messages"]
+        self.assertEqual(set(store), {"b00003", "b00004"})
+        self.assertTrue(store["b00003"]["subject"].startswith("a b z"))
+        self.assertLessEqual(len(store["b00003"]["subject"]), 200)
+
+    def test_failures_keep_the_last_check(self):
+        for output, code in ((None, "mail_failed"), ({"gmail_available": False, "messages": []}, "mail_unavailable")):
+            ev = {"kind": "done", "is_error": False}
+            with mock.patch.object(server.mail_sync, "since_date", return_value=server.date(2026, 1, 1)):
+                handler = types.SimpleNamespace(root=self.root, _mail_store=lambda: server.mail_sync.load(self.root))
+                run = types.SimpleNamespace(on_output=server.Handler._mail_task(handler, "en")[1])
+            server.RunManager._deliver(run, ev, output)
+            self.assertEqual((ev["is_error"], ev["code"]), (True, code))
+        self.assertIsNone(self.get_json("/api/mail")[1]["last_check"])
+
+    def test_broken_store_is_reported(self):
+        (self.root / "gmail_sync").mkdir()
+        (self.root / "gmail_sync" / "mail.json").write_text("{", encoding="utf-8")
+        self.assertIn("mail_unreadable", self.get_json("/api/overview")[1]["warnings"])
+        self.assertEqual(self.get_json("/api/mail")[0], 200)
+        self.assertEqual(self.post({"action": "ignore", "ids": ["m000001"]})[1]["code"], "mail_unreadable")
+
+    def test_run_is_isolated_and_cannot_be_continued(self):
+        seen = {}
+
+        def popen(cmd, **kw):
+            seen.update(cmd=cmd, cwd=kw["cwd"], empty=os.listdir(kw["cwd"]) == [])
+            out = [json.dumps({"type": "system", "subtype": "init", "session_id": SID}),
+                   json.dumps({"type": "result", "session_id": SID, "is_error": False,
+                               "structured_output": {"gmail_available": True, "messages": [msg()]}})]
+            return types.SimpleNamespace(stdin=types.SimpleNamespace(write=lambda s: seen.update(prompt=s), close=lambda: None),
+                                         stdout=iter(out), stderr=iter(()), pid=1, poll=lambda: 0, wait=lambda timeout=None: 0)
+        with mock.patch.object(server.subprocess, "Popen", popen), \
+                mock.patch.object(server, "resolve_claude_bin", return_value="claude"):
+            self.assertEqual(self.request("POST", "/api/run", {"command": "mail", "args": "xx"}, AJS)[0], 400)
+            self.assertEqual(self.request("POST", "/api/run", {"command": "mail", "args": "es", "session_id": SID}, AJS)[0], 400)
+            status, _, body = self.request("POST", "/api/run", {"command": "mail", "args": "es"}, AJS)
+            run = self.srv.manager.runs[json.loads(body)["run_id"]]
+            for _ in range(100):
+                if not run.active:
+                    break
+                time.sleep(0.05)
+        self.assertEqual(status, 200)
+        self.assertTrue(seen["empty"])
+        self.assertNotEqual(Path(seen["cwd"]).resolve(), self.root)
+        self.assertFalse(os.path.exists(seen["cwd"]))
+        self.assertIn('"company": "Acme"', seen["prompt"])
+        self.assertNotIn("Acme", " ".join(seen["cmd"]))
+        self.assertEqual(run.events[-1]["mail_new"], 1)
+        self.assertFalse(any(e.get("session_id") for e in run.events))
+
+    def test_status_rules(self):
+        ms = server.mail_sync
+        for current, signal, expected in (
+                ("drafted", "ack", "applied"), ("applied", "ack", None), ("applied", "assessment", "interview"),
+                ("interview", "interview", None), ("interview", "offer", "offer"), ("interview", "rejection", "rejected"),
+                ("offer", "rejection", None), ("hired", "rejection", None), ("withdrawn", "interview", None), ("applied", "info", None)):
+            self.assertEqual(ms.next_status(current, signal), expected, (current, signal))
+        today = server.date(2026, 6, 1)
+        self.assertEqual(ms.since_date({"last_check": "2026-05-20"}, [], today), server.date(2026, 5, 18))
+        self.assertEqual(ms.since_date({"last_check": None}, [], today), today - timedelta(days=120))
+        self.assertEqual(ms.since_date({"last_check": None}, [{"date": "2020-01-01"}], today), today - timedelta(days=365))
+
+
 if __name__ == "__main__":
     unittest.main()

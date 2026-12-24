@@ -22,6 +22,7 @@ On first run, the Home tab shows a **Setup checklist** when something is missing
 - **Home**: next steps (offers to answer, drafts with a deadline, interviews, strong matches you have not applied to, applications gone quiet), counts, Claude usage, and buttons to find jobs, rank them, prepare documents for a posting, build a learning plan, and create the HTML report.
 - **Jobs**: search, filters and sorting (best fit, closing soon, newest). Rows show the score, the deadline, and warnings: location or language that does not fit, suspicious text in the posting, or a job that is already in your applications. Click one for strengths, gaps and the buttons "Evaluate fit", "Prepare documents", and "Not interested" (free, with undo).
 - **Applications**: change a status and press Save, read and add notes (both free), open the CV, letter, posting and `documents/applications/<company>_<role>/` folder, and see which applications have had no news for 10 days or more. Buttons prepare an interview, record an outcome, list pending follow-ups, and close old applications.
+  "Check mail" finds the emails about your applications in Gmail and shows the evolution of each one (see [Mail](#mail)).
 - **Documents**: CVs, cover letters, reports and learning plans with preview, and a button to create or update the PDF of a `.tex` file (`lualatex` in `cv/`, `xelatex` in `cover_letters/`; it warns if a CV is not 2 pages or a letter is not 1).
 - **Profile**: editor for the files Claude reads as your profile. If a file changes on disk while you edit it, you choose which version to keep.
 - **Claude**: live console with Stop, "New conversation", replies in the same conversation, and a History of runs with their cost. When a task ends while the tab is in the background, the title blinks and (if you allow it) a notification appears.
@@ -43,6 +44,20 @@ The UI runs `claude -p` (non-interactive), which cannot stop to ask you for appr
 
 Anything else is denied, and the Claude tab lists what was denied when the task ends. That includes `/setup`, custom templates with another compiler, and job-portal CLIs you install: run those steps from a terminal with `claude` in the repo folder, or add an exact rule to `.claude/settings.local.json`. The lists live in `ALLOWED_TOOLS` and `DISALLOWED_TOOLS` in `ui/server.py`.
 
+## Mail
+
+"Check mail" in the Applications tab needs the Gmail connector of your Claude account (claude.ai, Settings, Connectors). It then:
+
+- shows every email under its application, as a timeline with a one-line summary and a link to Gmail;
+- proposes a status change when the latest email means one (interview, offer, rejection). You accept it or leave it as is. It never marks an offer as accepted or declined;
+- lists applications it found that are not in your tracker, so you can add them in one go, link them to an existing one, or ignore them.
+
+The first check goes back 120 days (further if you track older applications); later ones continue from the last check. It only runs when you press the button, and it uses your Claude plan like any other task.
+
+**What it can do.** The task is separate from the others. It has four Gmail read tools (`search_threads`, `get_thread`, `get_message`, `list_labels`) and no shell, files or web; it cannot send, label or delete mail. It runs in an empty folder and its conversation cannot be continued. Emails are untrusted text, so its answer must fit a fixed format, is cleaned, and is only ever a proposal.
+
+**What is kept.** `gmail_sync/mail.json` (git-ignored) holds the date, sender, subject, summary and Gmail id of each email, never the body. Claude reads the emails it finds, under the terms of your Claude account.
+
 ## Security model
 
 - Listens on `127.0.0.1` only (there is no option to expose it).
@@ -62,6 +77,7 @@ The amounts shown in the Home and Claude tabs are Claude Code's own estimate: to
 
 - `ui_data/runs.jsonl`: one line per finished task (time, label, cost, session id). `ui_data/` is git-ignored.
 - `job_search_tracker.csv`: status and note edits in the Applications tab write the CSV directly, by the rules of `/outcome` (header and line endings are preserved; a note never adds commas or quotes; leaving "Drafted" sets the date to today, the sending date). To also update the archive and `outcome.md`, use "Record outcome" (`/outcome`) instead.
+- `gmail_sync/mail.json`: the emails found by "Check mail" (see [Mail](#mail)). Accepting a proposal or adding applications writes the tracker.
 - `job_scraper/seen_jobs.json`: "Not interested" sets a job's status to `skipped` ("Undo" and "Restore" set it back to what it was).
 - Anything Claude writes when you launch a command (CVs, cover letters, reports, ...), exactly as running the command in a terminal would.
 
@@ -69,5 +85,5 @@ The amounts shown in the Home and Claude tabs are Claude Code's own estimate: to
 
 - One Claude task at a time.
 - Interactive commands work through the reply box in the Claude tab (the conversation is resumed with `--resume`).
-- `/gmail-sync` and `/notion-sync` are not exposed; run them from a terminal.
+- `/gmail-sync` and `/notion-sync` are not exposed; run them from a terminal. "Check mail" is separate from `/gmail-sync` and does not update `outcome.md`.
 - English and Spanish are built in; to add a language, add a block to `ui/static/i18n.js`.

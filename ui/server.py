@@ -36,9 +36,11 @@ DEFAULT_PORT = 8765
 sys.path.insert(0, str(HERE.parent / "tools"))
 import rank_state  # noqa: E402
 import report_data  # noqa: E402
+sys.path.insert(0, str(HERE))
+import mail_sync  # noqa: E402
 
 COMMANDS = {"scrape", "rank", "apply", "interview", "outcome", "upskill", "html-report", "evaluate", "custom",
-            "reply"}
+            "reply", "mail"}
 
 # --------------------------------------------------------------------------- permissions
 # WHAT CAN CLAUDE DO FROM THIS UI?
@@ -61,6 +63,7 @@ COMMANDS = {"scrape", "rank", "apply", "interview", "outcome", "upskill", "html-
 #   * LaTeX compiles are checked by ui/bash_guard.py, which refuses --shell-escape.
 #   * Your user-level settings and MCP servers are not loaded (set JOBDECK_USER_SETTINGS=1 to
 #     load the settings, e.g. if you sign in through an apiKeyHelper or a cloud provider).
+#   * Checking the mail is a separate task that can read Gmail and do nothing else (ui/mail_sync.py).
 #   * Everything else is denied. Denied tools are listed in the UI when the run ends,
 #     so you can run that step yourself from a terminal with `claude`.
 #
@@ -197,8 +200,18 @@ def load_tracker(root):
 
 def data_warnings(root):
     """Codes for data files that exist but cannot be read, so the UI never shows them as empty."""
-    problems = (read_seen(root / "job_scraper" / "seen_jobs.json")[2], read_tracker(root)[1])
+    problems = [read_seen(root / "job_scraper" / "seen_jobs.json")[2], read_tracker(root)[1]]
+    try:
+        mail_sync.load(root)
+    except ValueError:
+        problems.append("mail_unreadable")
     return [p for p in problems if p]
+
+
+def tracker_text(text, size=300):
+    """Text for a tracker cell. The tracker never holds a quoted field: no commas, double quotes or line breaks."""
+    clean = strip_control(re.sub(r"\s+", " ", text or "")).replace('"', "'")
+    return re.sub(r"\s*,\s*", " - ", clean).strip()[:size]
 
 
 def to_date(text):
@@ -501,6 +514,8 @@ class Run:
         self.started = utc_now()
         self.session_id = None
         self.on_done = on_done
+        self.on_output = None
+        self.temp_dir = None
         self.stopping = False  # stop() was called: the exit is not an error
 
     def add(self, event):
@@ -632,13 +647,18 @@ class RunManager:
             else:
                 return
 
-    def start(self, claude_bin, prompt, session_id, label=None, command=""):
+    def start(self, claude_bin, prompt, session_id, label=None, command="", cmd=None, on_output=None):
+        """cmd replaces the usual command line. on_output gets the structured answer; such a run works in an
+        empty folder and its conversation cannot be continued (it has read untrusted mail)."""
         with self.lock:
             self._finish_previous()
             if self.is_active():
                 raise ApiError(409, "busy", "A Claude task is already running")
             run = Run(uuid.uuid4().hex, label=(label if label is not None else prompt)[:500],
                       command=command, on_done=self.record_run)
+            run.on_output = on_output
+            cwd = tempfile.mkdtemp(prefix="jobdeck-") if on_output else str(self.root)
+            run.temp_dir = cwd if on_output else None
             kwargs = {}
             if os.name == "nt":
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -646,7 +666,7 @@ class RunManager:
                 kwargs["start_new_session"] = True  # own process group, so stop() can kill the whole tree
             try:
                 proc = subprocess.Popen(
-                    build_command(claude_bin, session_id), cwd=str(self.root),
+                    cmd or build_command(claude_bin, session_id), cwd=cwd,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, encoding="utf-8", errors="replace", **kwargs)
             except OSError as e:
@@ -673,11 +693,28 @@ class RunManager:
     def _read_stdout(run):
         for line in run.proc.stdout:
             try:
-                events = parse_line(json.loads(line))
+                obj = json.loads(line)
+                events = parse_line(obj)
             except (ValueError, TypeError, AttributeError):  # not JSON, or a shape we do not know
                 continue
             for ev in events:
+                if run.on_output:
+                    if ev["kind"] == "session":
+                        continue
+                    ev.pop("session_id", None)
+                    if ev["kind"] == "done" and not ev["is_error"]:
+                        RunManager._deliver(run, ev, obj.get("structured_output"))
                 run.add(ev)
+
+    @staticmethod
+    def _deliver(run, ev, output):
+        """Save the structured answer before the run is reported as done."""
+        try:
+            ev.update(run.on_output(output))
+        except ApiError as e:
+            ev.update({"is_error": True, "code": e.code, "result": e.detail})
+        except Exception as e:  # an answer in a shape we do not know
+            ev.update({"is_error": True, "code": "mail_failed", "result": type(e).__name__})
 
     @classmethod
     def _wait_exit(cls, run):
@@ -696,6 +733,9 @@ class RunManager:
         else:
             run.add({"kind": "done", "is_error": True, "code": "process_exited", "exit_code": code,
                      "result": f"Process exited (code {code})"})
+        if run.temp_dir:
+            with contextlib.suppress(OSError):
+                os.rmdir(run.temp_dir)
         run.active = False
 
     @staticmethod
@@ -763,6 +803,9 @@ def validate_run_args(command, args):
     elif command == "rank":
         if stripped and not RANK_ARGS_RE.match(stripped):
             raise bad
+    elif command == "mail":
+        if stripped not in mail_sync.LANGS:
+            raise bad
     elif command == "scrape":
         if stripped and stripped != "health" and not SCRAPE_FOCUS_RE.match(stripped):
             raise bad
@@ -772,6 +815,8 @@ def run_label(command, args):
     args = (args or "").strip()
     if command in ("custom", "reply"):
         return args[:500]
+    if command == "mail":
+        return "/mail"
     if command == "evaluate":
         return ("Evaluate fit: " + args)[:500]
     return ("/" + command + (" " + args if args else ""))[:500]
@@ -1009,6 +1054,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self._applications())
         if path == "/api/application-folder":
             return self._json(200, self._application_folder(self._q(query, "path", max_len=300)))
+        if path == "/api/mail":
+            try:
+                store = mail_sync.load(root)
+            except ValueError:  # reported by data_warnings
+                store = {"last_check": None, "messages": {}}
+            return self._json(200, mail_sync.view(store, load_tracker(root)))
         if path == "/api/runs":
             return self._json(200, self._runs_history())
         if path == "/api/documents":
@@ -1196,6 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
         mgr = self.server.manager
         if path == "/api/run":
             return self._json(200, self._run_start(self._body()))
+        if path == "/api/mail":
+            return self._json(200, self._mail_action(self._body()))
         if path == "/api/compile":
             return self._json(200, self._compile(self._body()))
         m = re.match(r"^/api/jobs/(.+)/status$", path)
@@ -1236,7 +1289,16 @@ class Handler(BaseHTTPRequestHandler):
         if not claude_bin:
             raise ApiError(500, "claude_missing", "The claude command was not found. Install Claude Code and "
                                                   "make sure it is on your PATH.")
-        run = mgr.start(claude_bin, prompt, session_id, label=run_label(command, args), command=command)
+        extra = {}
+        if command == "mail":
+            if session_id:
+                raise ApiError(400, "bad_session", "The mail task cannot continue a conversation")
+            if read_tracker(self.root)[1]:
+                raise ApiError(500, "read_failed", "Could not read the application tracker")
+            prompt, save = self._mail_task(args.strip())
+            extra = {"cmd": mail_sync.command(claude_bin, max_budget(), os.environ.get("JOBDECK_USER_SETTINGS") == "1"),
+                     "on_output": save}
+        run = mgr.start(claude_bin, prompt, session_id, label=run_label(command, args), command=command, **extra)
         return {"run_id": run.id}
 
     def _job_status(self, key, body):
@@ -1314,10 +1376,13 @@ class Handler(BaseHTTPRequestHandler):
             if status not in TRACKER_STATUSES:
                 raise ApiError(400, "invalid_status", "Invalid status")
         # the tracker never holds a quoted field: no commas, double quotes or line breaks in a note
-        clean = strip_control(re.sub(r"\s+", " ", note or "")).replace('"', "'")
-        clean = re.sub(r"\s*,\s*", " - ", clean).strip()[:300]
+        clean = tracker_text(note)
         if status is None and not clean:
             raise _bad("Nothing to change")
+        return self._tracker_update(index, ident, prev_status, status, clean)
+
+    def _tracker_update(self, index, ident, prev_status, status, clean, note_date=None, sent_date=None):
+        """Rewrite one tracker row. The dates default to today; a change that comes from an email brings its own."""
         path = self.root / "job_search_tracker.csv"
         stale = ApiError(409, "stale", "The tracker has changed; reload")
         with self.server.manager.exclusive(), self.server.file_lock:
@@ -1351,23 +1416,149 @@ class Handler(BaseHTTPRequestHandler):
                 raise stale
             for r in rows[1:]:
                 r.extend([""] * (width - len(r)))
-            today = date.today().isoformat()
+            sent = sent_date or date.today().isoformat()
             dated = False
             if status is not None and status != old.lower():
                 row[col["status"]] = status
                 # a drafted row carries the draft date; once sent, the clocks count from the sending date
                 if old.lower() == "drafted" and "date" in col:
-                    row[col["date"]] = today
+                    row[col["date"]] = sent
                     dated = True
             if clean:
                 notes = row[col["notes"]].strip()
-                row[col["notes"]] = (notes + "; " if notes else "") + today + " " + clean
+                row[col["notes"]] = (notes + "; " if notes else "") + (note_date or date.today().isoformat()) + " " + clean
             buf = io.StringIO(newline="")
             csv.writer(buf, lineterminator="\r\n" if crlf else "\n").writerows(rows)
             if path.stat().st_mtime_ns != mtime:  # something else wrote it meanwhile
                 raise stale
             atomic_write(path, buf.getvalue().encode("utf-8-sig" if bom else "utf-8"))
-        return {"ok": True, "date_updated": today if dated else None}
+        return {"ok": True, "date_updated": sent if dated else None}
+
+    # ---- mail
+    def _mail_store(self):
+        try:
+            return mail_sync.load(self.root)
+        except ValueError:
+            raise ApiError(500, "mail_unreadable", "gmail_sync/mail.json could not be read")
+
+    def _mail_save(self, store):
+        path = mail_sync.path_of(self.root)
+        path.parent.mkdir(exist_ok=True)
+        atomic_write(path, (json.dumps(store, indent=1, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
+
+    def _mail_task(self, lang):
+        """(prompt, start() options) of the read-only Gmail task."""
+        rows, today = load_tracker(self.root), date.today()
+        keys = mail_sync.app_keys(rows)
+        prompt = mail_sync.prompt(rows, mail_sync.since_date(self._mail_store(), rows, today), lang)
+
+        def save(output):
+            if not isinstance(output, dict):
+                raise ApiError(500, "mail_failed", "The task gave no usable answer")
+            if output.get("gmail_available") is False:
+                raise ApiError(500, "mail_unavailable", "Gmail is not connected")
+            with mail_sync.LOCK:
+                store = self._mail_store()
+                new = mail_sync.merge(store, output, keys, today)
+                store["last_check"] = today.isoformat()
+                self._mail_save(store)
+            return {"mail_new": new}
+        return prompt, save
+
+    def _mail_action(self, body):
+        """Apply what the user decided about their mail. Only 'accept' and 'create' touch the tracker."""
+        action = get_str(body, "action")
+        stale = ApiError(409, "stale", "The list has changed; reload")
+        if action == "create":
+            return self._mail_create(body, stale)
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not ids or len(ids) > 500 or not all(isinstance(i, str) for i in ids):
+            raise _bad("Field 'ids' must be a list of message ids")
+        rows = load_tracker(self.root)
+        store = self._mail_store()
+        if any(i not in store["messages"] for i in ids):
+            raise stale
+        change, result = {}, {"ok": True}
+        if action == "accept":
+            shown = mail_sync.view(store, rows)
+            found = next((p for p in shown["proposals"] if p["id"] == ids[0]), None)
+            if found is None or found["status"] != get_str(body, "status"):
+                raise stale
+            row, mine = rows[found["index"]], shown["apps"][str(found["index"])]
+            message = store["messages"][found["id"]]
+            result = self._tracker_update(
+                found["index"], tuple(row[k].strip() for k in ("date", "company", "role")), row["status"],
+                found["status"], tracker_text(mail_sync.note_of(message)), message["date"], mine[0]["date"])
+            ids, change = [m["id"] for m in mine], {"state": "done"}
+        elif action == "dismiss":
+            change = {"state": "done"}
+        elif action == "ignore":
+            change = {"state": "ignored", "app": None}
+        elif action == "restore":
+            change = {"state": "new"}
+        elif action == "detach":
+            change = {"state": "new", "app": None}
+        elif action == "assign":
+            index = get_int(body, "index")
+            if not 0 <= index < len(rows) or any(
+                    rows[index][k].strip() != get_str(body, k, default="").strip() for k in ("company", "role")):
+                raise stale
+            change = {"state": "new", "app": mail_sync.app_keys(rows)[index]}
+        else:
+            raise _bad("Unknown action")
+        with mail_sync.LOCK:
+            store = self._mail_store()
+            for i in ids:
+                if i in store["messages"]:
+                    store["messages"][i].update(change)
+            self._mail_save(store)
+        return result
+
+    def _mail_create(self, body, stale):
+        """Add tracker rows for applications known only from their mail."""
+        groups = body.get("groups")
+        if not isinstance(groups, list) or not 0 < len(groups) <= 200 or not all(isinstance(g, dict) for g in groups):
+            raise _bad("Field 'groups' must be a list")
+        path = self.root / "job_search_tracker.csv"
+        with self.server.manager.exclusive(), self.server.file_lock, mail_sync.LOCK:
+            store = self._mail_store()
+            rows, problem = read_tracker(self.root)
+            if problem:
+                raise ApiError(500, "read_failed", "Could not read the application tracker")
+            taken, new = set(mail_sync.app_keys(rows)), []
+            for g in groups:
+                ids = g.get("ids")
+                company = tracker_text(get_str(g, "company", max_len=200), 80)
+                role = tracker_text(get_str(g, "role", max_len=300), 120)
+                if not company or not role or not isinstance(ids, list) or not ids:
+                    raise _bad("Company, role and messages are required")
+                if any(not isinstance(i, str) or i not in store["messages"]
+                       or store["messages"][i].get("app") in taken for i in ids):
+                    raise stale
+                messages = [{**store["messages"][i], "id": i} for i in ids]
+                messages = mail_sync.by_date(messages)
+                last = messages[-1]
+                new.append(({"date": messages[0]["date"], "company": company, "role": role,
+                             "status": mail_sync.folded_status(messages),
+                             "notes": last["date"] + " " + tracker_text(mail_sync.note_of(last))}, ids))
+            if path.is_file() and path.stat().st_size:
+                try:
+                    table, bom, crlf = read_tracker_raw(path)
+                except (OSError, UnicodeDecodeError, csv.Error):
+                    raise ApiError(500, "read_failed", "Could not read the application tracker")
+            else:
+                table, bom, crlf = [list(report_data.FIELDS)], False, False
+            header = [h.strip().lower() for h in table[0]]
+            table += [[row.get(h, "") for h in header] for row, _ in new]
+            buf = io.StringIO(newline="")
+            csv.writer(buf, lineterminator="\r\n" if crlf else "\n").writerows(table)
+            atomic_write(path, buf.getvalue().encode("utf-8-sig" if bom else "utf-8"))
+            keys = mail_sync.app_keys(rows + [row for row, _ in new])[len(rows):]
+            for (_, ids), key in zip(new, keys):
+                for i in ids:
+                    store["messages"][i].update({"app": key, "state": "done"})
+            self._mail_save(store)
+        return {"ok": True, "created": len(new)}
 
     def _profile_put(self, body):
         file_id = get_str(body, "id")
