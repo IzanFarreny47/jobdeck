@@ -2,7 +2,12 @@
 
 ## Reporting a vulnerability
 
-Please report security findings privately via **[GitHub private vulnerability reporting](https://github.com/ai-job-search-dev/ai-job-search/security/advisories/new)** rather than a public issue. You will get a response within a few days, credit in the fix unless you prefer otherwise, and public disclosure coordinated with the patch.
+Please report security findings privately rather than in a public issue:
+
+- **The web interface (`ui/`) and anything specific to Jobdeck:** [report it to Jobdeck](https://github.com/IzanFarreny47/jobdeck/security/advisories/new).
+- **The commands, skills, templates and tools that come from ai-job-search:** [report it to ai-job-search](https://github.com/ai-job-search-dev/ai-job-search/security/advisories/new), so the fix reaches everyone who uses it. If you are not sure, report it to Jobdeck.
+
+Jobdeck is a personal project: reports are answered as soon as possible, with credit in the fix unless you prefer otherwise.
 
 If the private form is unavailable, open a public issue that describes the *class* of problem without a working recipe, and note that you have details to share privately.
 
@@ -49,5 +54,6 @@ Instruction-level defenses raise the bar; permission-level defenses bound the da
 
 ## Scope notes
 
+- The web interface starts Claude without approval prompts, so it has its own, narrower permission list: see [ui/README.md](ui/README.md#permissions).
 - Portal CLI skills make live requests only when you run them; CI never does.
 - Community fork skills listed in the [forks index](https://github.com/ai-job-search-dev/ai-job-search/discussions/78) are **not** covered by this policy - review the code you copy, as the index itself says.

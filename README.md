@@ -3,7 +3,7 @@
 [![CI](https://github.com/IzanFarreny47/jobdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/IzanFarreny47/jobdeck/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-2A9D8F?style=flat)](LICENSE)
 
-A local web interface for running your job search with [Claude Code](https://claude.com/claude-code): find postings, rank them against your profile, tailor a CV and cover letter, and track every application from the browser.
+A local web interface for running your job search with [Claude Code](https://claude.com/claude-code): find postings, rank them against your profile, apply with your own CV or a tailored one, and track every application from the browser.
 
 **Based on [ai-job-search](https://github.com/ai-job-search-dev/ai-job-search)** by Mads Lorentzen and contributors, which provides the commands, skills, templates and tools. Jobdeck adds the web interface in [`ui/`](ui/README.md). It is a separate project, not affiliated with or endorsed by ai-job-search or Anthropic.
 
@@ -14,10 +14,19 @@ python3 ui/server.py   # Windows: double-click ui/start.bat
 ```
 
 <p align="center">
-  <img src="assets/readme/jobdeck.png" alt="The Jobs tab of Jobdeck with fictional data: ranked postings with score, deadline and warnings, and one posting open with its strengths and gaps." width="100%">
+  <img src="assets/readme/jobdeck.png" alt="The Jobs tab of Jobdeck with fictional data: ranked postings with score, deadline and warnings, and one posting open with its strengths, gaps and the Apply button." width="100%">
 </p>
 
-A small local page launches the workflow commands and shows the files they write: jobs, applications, documents, your profile, and a live Claude console with run costs. It uses only the Python standard library, listens on `127.0.0.1` only, and comes in English and Spanish.
+- **Jobs:** every posting with a fit score, its strengths and gaps, and warnings about location, language or suspicious text.
+- **Apply:** choose one of your own PDFs, and ask Claude for a cover letter only if you want one. Jobdeck opens the posting and records the application; it never sends anything for you. The full workflow, with a tailored CV and letter, is one click away.
+- **Applications and Mail:** one column per stage, and a Gmail check that proposes status changes for you to accept.
+- **Documents, Profile and Claude:** preview your files, edit your profile, and follow each task live with its estimated cost.
+
+<p align="center">
+  <img src="assets/readme/jobdeck-apply.png" alt="The Apply dialog of Jobdeck with fictional data: a choice of CV and an optional cover letter written by Claude." width="100%">
+</p>
+
+It launches the workflow commands and shows the files they write. It uses only the Python standard library, listens on `127.0.0.1` only, and comes in English and Spanish, with light and dark themes.
 
 It needs Python 3.10+ and the Claude Code CLI; compiling PDFs from it needs the TeX setup from [SETUP.md](SETUP.md). Each run counts against your Claude plan's usage limits (or your API credits). Details, the permission list, and the security model are in [ui/README.md](ui/README.md).
 
