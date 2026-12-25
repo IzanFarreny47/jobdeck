@@ -2,7 +2,7 @@
 // All untrusted text (postings, tracker notes, Claude output) is rendered with textContent only.
 // i18n.js (loaded first) provides t(id, vars), hasMessage(id), getLang() and setLang().
 
-const TABS = ["home", "jobs", "applications", "documents", "profile", "claude"];
+const TABS = ["home", "jobs", "applications", "mail", "documents", "profile", "claude"];
 const EMPTY_OVERVIEW = {
   warnings: [], jobs: { total: 0, by_status: {}, by_verdict: {} }, applications: { total: 0, by_bucket: {} },
   documents: { cvs: 0, cover_letters: 0 }, profile_name: "",
@@ -49,7 +49,7 @@ const isHttp = (u) => typeof u === "string" && /^https?:\/\/\S+$/i.test(u);
 // Collapse whitespace and drop control characters (tracker text goes into a Claude prompt).
 const cleanText = (s) => String(s || "").replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim();
 const fileUrl = (path) => "/files/" + path.split("/").map(encodeURIComponent).join("/");
-const narrow = () => window.matchMedia("(max-width: 860px)").matches;
+const narrow = () => window.matchMedia("(max-width: 1180px)").matches;
 
 function store(kind, key, value) {
   try {
@@ -83,20 +83,48 @@ function deadlineText(n) {
   if (n === 0) return t("deadline.today");
   return t(n === 1 ? "deadline.day" : "deadline.days", { n });
 }
-function deadlineCell(value) {
+function deadlineChip(value) {
   const n = daysUntil(value);
-  if (n === null) return value ? String(value) : "";
-  if (n > SOON_DAYS) return fmtDay(value);
-  return el("span", { class: "badge " + (n < 0 ? "" : n < 1 ? "b-red" : "b-amber"), title: fmtDay(value), text: deadlineText(n) });
+  if (n === null) return chip(String(value));
+  if (n > SOON_DAYS) return chip(t("jobs.closes", { date: fmtDay(value) }));
+  return chip(deadlineText(n), n < 0 ? "" : n < 1 ? "c-bad" : "c-warn", fmtDay(value));
 }
 
-function button(text, onclick, cls, extra) { return el("button", { type: "button", class: cls || "small", text, onclick, ...extra }); }
-function extLink(url, text, cls) {
-  if (!isHttp(url)) return null;
-  return el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls || "btn small", text });
+// Icons are 24px line drawings; the content security policy allows no inline styles, so CSS sets size and colour.
+const ICONS = {
+  mail: "M4 6h16v12H4zM4 7l8 6 8-6", star: "m12 4 2.4 5 5.600.7-4.100 3.800 1.100 5.500-5-2.800-5 2.800 1.100-5.500L4 9.700 9.600 9z",
+  send: "M20 4 3.500 10.500l6.500 3 3 6.500zM10 13.500l4-4", talk: "M4 5.500h16v11h-8L7.500 20v-3.500H4z", clock: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16M12 8v4.500l3 2",
+  cards: "M10 4h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M5.500 6.500 4 7l3 12", check: "m5 12.500 4.500 4.500L19 7.500", dash: "M6 12h12",
+  system: "M4 5h16v11H4zM9 20h6M12 16v4", light: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2.500v2M12 19.500v2M2.500 12h2M19.500 12h2M5.300 5.300l1.400 1.400M17.300 17.300l1.400 1.400M18.700 5.300l-1.400 1.400M6.700 17.300l-1.400 1.400",
+  dark: "M19.500 14.500A8 8 0 0 1 9.500 4.500a8 8 0 1 0 10 10z", spark: "M12 3c.9 5.200 3.800 8.100 9 9-5.200.9-8.100 3.800-9 9-.9-5.200-3.800-8.100-9-9 5.200-.9 8.100-3.800 9-9z",
+};
+function svgNode(tag, attrs) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
 }
-function fileLink(path, text) {
-  return el("a", { href: fileUrl(path), target: "_blank", rel: "noopener noreferrer", class: "btn small", text });
+function svg(name) {
+  const s = svgNode("svg", { viewBox: "0 0 24 24", class: "icon" + (name === "spark" ? " spark" : ""), "aria-hidden": "true" });
+  s.append(svgNode("path", { d: ICONS[name] }));
+  return s;
+}
+
+function button(text, onclick, cls, extra) { return el("button", { type: "button", class: cls === undefined ? "small" : cls, text, onclick, ...extra }); }
+// Every button that starts Claude carries the same mark.
+const claudeButton = (text, props) => el("button", { type: "button", title: t("claude.uses"), ...props }, svg("spark"), text);
+// Secondary options stay folded; what is open survives a re-render.
+const openDisclosures = new Set();
+function disclosure(key, label, ...children) {
+  return el("details", { class: "disclosure", open: openDisclosures.has(key),
+    ontoggle: (e) => { if (e.target.open) openDisclosures.add(key); else openDisclosures.delete(key); } },
+    el("summary", { "data-key": "open-" + key, text: label }), children);
+}
+function extLink(url, text, cls, extra) {
+  if (!isHttp(url)) return null;
+  return el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls || "btn small", text, ...extra });
+}
+function fileLink(path, text, extra) {
+  return el("a", { href: fileUrl(path), target: "_blank", rel: "noopener noreferrer", class: "btn small", text, ...extra });
 }
 const chip = (text, cls, title) => el("span", { class: "chip " + (cls || ""), text, title });
 
@@ -114,13 +142,14 @@ function focusKey(key, caret) {
   if (!node) return false;
   node.focus({ preventScroll: !!caret });
   if (caret) { try { node.setSelectionRange(caret[0], caret[1]); } catch (e) { /* not a text field */ } }
-  return true;
+  return document.activeElement === node;  // false when it is hidden
 }
+const focusHeading = () => { const h = $("tab-" + currentTab()).querySelector("h2"); if (h) h.focus({ preventScroll: true }); };
 
 // ---------------------------------------------------------------- toast and dialogs
 let toastTimer = null;
 function hideToast() { clearTimeout(toastTimer); const b = clear($("toast")); b.className = "toast empty-toast"; }
-// kind: true = error (stays until dismissed), "warn", or nothing
+// kind: true = error (stays until dismissed), "warn", or nothing. action: {text, onclick, stay}
 function toast(msg, kind, action) {
   const box = clear($("toast"));
   box.className = "toast" + (kind === true ? " error" : kind === "warn" ? " warn" : "");
@@ -128,7 +157,7 @@ function toast(msg, kind, action) {
     action ? button(action.text, () => { hideToast(); action.onclick(); }) : null,
     kind === true || action ? button("×", hideToast, "small", { "aria-label": t("common.close") }) : null);
   clearTimeout(toastTimer);
-  if (kind !== true) toastTimer = setTimeout(hideToast, action ? 12000 : 5000);
+  if (kind !== true && !(action && action.stay)) toastTimer = setTimeout(hideToast, action ? 12000 : 5000);
 }
 
 function closeModal() { const m = $("modal"); if (m) m.close(); }
@@ -145,7 +174,7 @@ function openModal(title, body, opts) {
       if (opts.onclose) opts.onclose();
     } },
     el("div", { class: "modal-inner" },
-      el("div", { class: "modal-head" }, el("h3", { id: "modal-title", text: title }), button(t("common.close"), () => m.close())),
+      el("div", { class: "modal-head" }, el("h3", { id: "modal-title", text: title }), button(opts.closeText || t("common.close"), () => m.close())),
       body));
   document.body.append(m);
   m.showModal();
@@ -190,15 +219,7 @@ function errMsg(e) {
   return (e && e.message) || t("err.unknown");
 }
 
-function scoreBadge(score, verdict) {
-  if (score === undefined || score === null || score === "") return null;
-  const n = Number(score);
-  const cls = n >= 75 ? "b-green" : n >= 60 ? "b-teal" : n >= 45 ? "b-amber" : "";
-  return el("span", { class: "badge " + cls, text: String(score), title: verdict ? verdictLabel(verdict) : null });
-}
-// Cells carry their column name: on phones the rows become cards and CSS prints it as a label.
 function table(headers, rows, cls) {
-  for (const row of rows) [...row.children].forEach((td, i) => { if (headers[i]) td.dataset.label = headers[i]; });
   return el("div", { class: "table-wrap" }, el("table", { class: cls },
     el("thead", {}, el("tr", {}, headers.map((h) => el("th", { scope: "col", text: h })))), el("tbody", {}, rows)));
 }
@@ -277,11 +298,16 @@ function showTab() {
     a.classList.toggle("active", on);
     if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
-  if (!titleTimer) document.title = baseTitle();
+  if (!titleNews) document.title = baseTitle();
   if (tab === "claude") scrollLog();
 }
-const baseTitle = () => t("nav." + currentTab()) + " · Jobdeck";
-window.addEventListener("hashchange", showTab);
+const baseTitle = () => t("nav." + currentTab()) + " - Jobdeck";
+window.addEventListener("hashchange", () => {
+  showTab();
+  renderWorking();
+  const at = document.activeElement;  // the button that brought us here may be hidden now
+  if (!at || at === document.body || at.closest(".tab.hidden")) focusHeading();
+});
 function goTo(tab, key) {
   location.hash = "#" + tab;
   // hashchange (which shows the tab) is dispatched after this task
@@ -301,7 +327,7 @@ async function refreshData() {
   renderBanner(failed);
   $("profile-name").textContent = data.overview.profile_name || "";
   keepFocus(() => {
-    renderHome(); renderJobs(); renderApplications(); renderDocuments(); renderHistory(); renderPermissions();
+    renderHome(); renderJobs(); renderApplications(); renderMail(); renderDocuments(); renderHistory(); renderPermissions();
   });
 }
 function renderBanner(failed) {
@@ -324,10 +350,72 @@ async function paidRun(command, args, title) {
   await startRun(command, args);
 }
 const paidButton = (text, command, args, cls, extra) =>
-  button(text, () => paidRun(command, typeof args === "function" ? args() : args, text), cls, extra);
+  claudeButton(text, { class: cls || "", onclick: () => paidRun(command, typeof args === "function" ? args() : args, text), ...extra });
+
+// ---------------------------------------------------------------- applying with your own CV
+// Pieces, not a package: your CV as it is, a letter only if you want one. Oldest first, so the original leads.
+const ownCvs = () => data.docs.filter((d) => d.kind === "upload" && d.pdf && d.pdf.startsWith("documents/cv/") && !/[,"]/.test(d.pdf))
+  .sort((a, b) => String(a.modified).localeCompare(String(b.modified)));
+const fullPath = (p) => (/^[A-Z]:/i.test((data.health || {}).root || "") ? (data.health.root + "/" + p).replace(/\//g, "\\") : ((data.health || {}).root || "") + "/" + p);
+async function copyPath(p, text) {
+  try { await navigator.clipboard.writeText(fullPath(p)); toast(text || t("send.copied")); return true; } catch (e) { toast(t("send.copy_failed", { path: fullPath(p) }), "warn"); return false; }
+}
+function cvPicker() {
+  const cvs = ownCvs();
+  const last = store(localStorage, "ajs-my-cv");
+  const chosen = cvs.find((d) => d.pdf === last) || cvs[0];
+  const box = cvs.length ? el("fieldset", { class: "cv-pick" }, el("legend", { text: t("send.cv") }), cvs.map((d) => {
+    const radio = el("input", { type: "radio", name: "own-cv", value: d.pdf });
+    radio.checked = d === chosen;
+    return el("div", { class: "cv-row" }, el("label", { class: "opt" }, radio, el("span", { class: "wrap-any", text: d.name.replace(/\.pdf$/i, "") })),
+      fileLink(d.pdf, t("docs.view"), { "aria-label": t("docs.view") + ": " + d.name }));
+  })) : el("p", { class: "notice", text: t("send.no_cv") });
+  return { box, value: () => { const r = box.querySelector("input:checked"); if (r) store(localStorage, "ajs-my-cv", r.value); return r ? r.value : null; } };
+}
+// job: {title, company, url, deadline, rank_score}; company and title are asked for when only the link is known
+function openApply(job) {
+  const pick = cvPicker();
+  const url = String(job.url).trim().replace(/,/g, "%2C").replace(/"/g, "%22");
+  const field = (label) => el("input", { type: "text", maxlength: "120", "aria-label": label, placeholder: label });
+  const company = job.company ? null : field(t("mail.company"));
+  const role = job.title ? null : field(t("mail.role"));
+  const letter = el("input", { type: "checkbox", disabled: !profileReady() || con.running });
+  const go = button(t("send.go"), async () => {
+    const cv = pick.value();
+    const who = { company: company ? company.value.trim() : job.company, role: role ? role.value.trim() : job.title };
+    if (!cv) { toast(t("send.no_cv"), true); return; }
+    if (!who.company || !who.role) { toast(t("send.names"), true); (company && !who.company ? company : role).focus(); return; }
+    if (con.running) { toast(t("err.busy"), "warn"); return; }
+    const copied = copyPath(cv, t("send.saved"));  // before the new tab takes the focus
+    window.open(url, "_blank", "noopener,noreferrer");
+    const wantsLetter = letter.checked;
+    go.disabled = true;
+    let r;
+    try {
+      r = await api("POST", "/api/apply", { ...who, source: url, cv, deadline: job.deadline || null, score: hasScore(job) ? Number(job.rank_score) : null });
+    } catch (e) { toast(errMsg(e), true); go.disabled = false; return; }
+    m.close();
+    await copied;
+    homeState.url = "";
+    await refreshData();
+    openApp(r.index);
+    if (wantsLetter) await startRun("letter", url);
+  }, "primary", { disabled: !ownCvs().length });
+  const m = openModal(job.company ? t("send.title", { company: job.company }) : t("send.btn"), [
+    job.title ? el("p", { class: "muted", text: job.title }) : null, company, role, pick.box,
+    el("label", { class: "opt" }, letter, svg("spark"), el("span", { text: t("send.letter") })),
+    el("p", { class: "muted", text: t("send.how") }),
+    el("div", { class: "modal-actions" }, button(t("common.cancel"), () => m.close(), ""), go)]);
+}
+function changeCv(a) {
+  const pick = cvPicker();
+  const m = openModal(t("send.change_title", { company: a.company }), [pick.box, el("div", { class: "modal-actions" }, button(t("common.cancel"), () => m.close(), ""),
+    button(t("profile.save"), async () => { const cv = pick.value(); if (cv && await saveApp(a, { cv })) m.close(); }, "primary", { disabled: !ownCvs().length }))]);
+}
 
 // ---------------------------------------------------------------- Home
-const homeState = { url: "", focus: "", all: false, limit: "", top: "" };
+const homeState = { url: "", focus: "", all: false, limit: "", top: "", moreSteps: false };
+const STEPS_SHOWN = 5;
 
 function rankArgs() {
   const parts = [];
@@ -341,6 +429,19 @@ function rankArgs() {
   }
   return parts.join(" ");
 }
+function searchJobs() {
+  const f = cleanText(homeState.focus);
+  if (f && !/^[\p{L}\p{N} +#-]{1,80}$/u.test(f)) { toast(t("home.focus_bad"), true); return; }
+  paidRun("scrape", f, t("home.scrape"));
+}
+function applyFromLink() {
+  const u = homeState.url.trim();
+  if (!u) { toast(t("home.url_empty"), true); return; }
+  if (!isHttp(u)) { toast(t("home.url_bad"), true); return; }
+  openApply({ url: u });
+}
+const homeField = (key, props) => el("input", { "data-key": "home-" + key, value: homeState[key],
+  oninput: (e) => { homeState[key] = e.target.value; }, ...props });
 
 function setupChecklist() {
   const h = data.health;
@@ -356,105 +457,129 @@ function setupChecklist() {
     const missing = [!h.lualatex ? "lualatex" : null, !h.xelatex ? "xelatex" : null].filter(Boolean).join(", ");
     items.push(el("li", { text: t("setup.latex", { missing }) }));
   }
-  return items.length ? el("div", { class: "card setup" }, el("h3", { text: t("setup.title") }), el("ul", {}, items)) : null;
+  return items.length ? el("div", { class: "panel setup" }, el("h3", { text: t("setup.title") }), el("ul", {}, items)) : null;
 }
 
-const openForApplying = (j) => !j.tracked_status && !["skipped", "expired"].includes(j.status)
+// still to decide: not in applications, not dismissed, not expired
+const isOpenJob = (j) => !j.tracked_status && !["skipped", "expired"].includes(j.status);
+const openForApplying = (j) => isOpenJob(j)
   && j.location_verdict !== "FAIL" && j.language_gate !== "FAIL" && !(daysUntil(j.deadline) < 0);
+const isNewJob = (j) => (j.status || "new") === "new";
+// scored jobs first, by score; then the quick guess made when the job was found
+const fitOrder = (j) => (hasScore(j) ? 1000 + Number(j.rank_score) : { high: 3, medium: 2, low: 1 }[String(j.fit).toLowerCase()] || 0);
 
 function nextSteps() {
   const items = [];
-  const mail = data.mail.proposals.length + data.mail.unassigned.length;
-  if (mail) items.push({ text: t(mail === 1 ? "next.mail_one" : "next.mail", { n: mail }), urgent: true, go: () => goTo("applications", "mail-box") });
-  const app = (a, text, urgent) => items.push({ text, urgent, go: () => goTo("applications", "app-" + a.index) });
+  const mail = mailPending();
+  if (mail) items.push({ icon: "mail", text: t(mail === 1 ? "next.mail_one" : "next.mail", { n: mail }), urgent: true, go: () => goTo("mail") });
+  const app = (icon, a, text, urgent) => items.push({ icon, text, urgent, go: () => openApp(a.index) });
   const by = (bucket) => data.apps.filter((a) => a.bucket === bucket);
-  for (const a of by("Offer")) app(a, t("next.offer", { company: a.company }), true);
+  for (const a of by("Offer")) app("star", a, t("next.offer", { company: a.company }), true);
   for (const a of by("Drafted").filter((x) => x.deadline_days !== null && x.deadline_days >= 0).sort((x, y) => x.deadline_days - y.deadline_days)) {
-    app(a, t("next.draft_due", { company: a.company, when: deadlineText(a.deadline_days).toLowerCase() }), a.deadline_days <= SOON_DAYS);
+    app("send", a, t("next.draft_due", { company: a.company, when: deadlineText(a.deadline_days).toLowerCase() }), a.deadline_days <= SOON_DAYS);
   }
-  for (const a of by("Interview")) app(a, t("next.interview", { company: a.company }));
-  for (const a of by("Drafted").filter((x) => x.deadline_days === null)) app(a, t("next.draft", { company: a.company }));
+  for (const a of by("Interview")) app("talk", a, t("next.interview", { company: a.company }));
+  for (const a of by("Drafted").filter((x) => x.deadline_days === null)) app("send", a, t("next.draft", { company: a.company }));
   const strong = data.jobs.filter((j) => Number(j.rank_score) >= STRONG_SCORE && openForApplying(j));
   if (strong.length) {
-    items.push({ text: t(strong.length === 1 ? "next.strong_one" : "next.strong", { n: strong.length }), go: () => {
-      Object.assign(jobFilters, { q: "", status: "", verdict: "", onlyRanked: true, hideDone: true, sort: "score" });
-      renderJobs(); goTo("jobs", "job-" + strong[0].key);
-    } });
+    items.push({ icon: "cards", text: t(strong.length === 1 ? "next.strong_one" : "next.strong", { n: strong.length }), go: () => openJob(strong[0].key) });
   }
   const quiet = data.apps.filter((a) => a.followup_due);
-  if (quiet.length) items.push({ text: t(quiet.length === 1 ? "next.quiet_one" : "next.quiet", { n: quiet.length }), go: () => goTo("applications", "app-" + quiet[0].index) });
-  const fresh = data.jobs.filter((j) => (j.status || "new") === "new").length;
-  if (fresh) items.push({ text: t(fresh === 1 ? "next.new_one" : "next.new", { n: fresh }), go: () => goTo("home", "home-rank") });
-  return items.slice(0, 6);
+  if (quiet.length) items.push({ icon: "clock", text: t(quiet.length === 1 ? "next.quiet_one" : "next.quiet", { n: quiet.length }), go: () => openApp(quiet[0].index) });
+  const fresh = data.jobs.filter(isNewJob).length;
+  if (fresh) items.push({ icon: "cards", text: t(fresh === 1 ? "next.new_one" : "next.new", { n: fresh }), go: () => goTo("jobs", "jobs-rank") });
+  return items;
+}
+
+const signs = (items, cls, icon) => (Array.isArray(items) ? items : []).map((i) => el("div", { class: cls }, svg(icon), el("span", { text: String(i) })));
+
+// The best undecided job, lying on top of the others.
+function topCard() {
+  const waiting = data.jobs.filter(openForApplying).sort((a, b) => fitOrder(b) - fitOrder(a));
+  const j = waiting[0];
+  if (!j) {
+    return el("div", {}, el("h3", { text: t("home.top") }), el("div", { class: "empty slot" }, el("p", { text: t("home.no_top") }),
+      paidButton(t("home.scrape"), "scrape", "", "primary", { disabled: !profileReady() })));
+  }
+  const rest = waiting.length - 1;
+  const edges = rest >= 5 ? 3 : rest >= 2 ? 2 : rest;
+  return el("div", {}, el("h3", { text: t("home.top") }),
+    el("div", { class: "deck" },
+      el("article", { class: "top-card" }, fitIndex(j, true),
+        el("div", { class: "body" }, el("h4", { text: j.title || t("jobs.untitled") }),
+          el("p", { class: "where", text: [j.company, j.location].filter(Boolean).join(", ") }),
+          signs((j.strengths || []).slice(0, 2), "plus", "check"), signs((j.gaps || []).slice(0, 1), "minus", "dash"),
+          j.deadline ? el("div", { class: "chips" }, deadlineChip(j.deadline)) : null,
+          el("div", { class: "row-actions" },
+            isHttp(j.url) ? button(t("send.btn"), () => openApply(j), "primary", { "data-key": "home-top-apply" }) : null,
+            button(t("home.details"), () => openJob(j.key), "", { "data-key": "home-top-open" })))),
+      [1, 2, 3].slice(0, edges).map((n) => el("div", { class: "edge e" + n }))),
+    rest ? el("p", { class: "waiting", text: t(rest === 1 ? "home.waiting_one" : "home.waiting", { n: rest }) }) : null);
+}
+
+function pipeline() {
+  const step = (n, label, go, key) => el("button", { type: "button", class: n ? "" : "zero", onclick: go, "data-key": key },
+    el("span", { class: "n", text: String(n) }), el("span", { class: "w", text: label }));
+  const stages = BUCKETS.filter((b) => b !== "Rejected/Closed" && (b !== "Hired" || data.apps.some((a) => a.bucket === b)));
+  return el("section", { class: "section" }, el("h3", { text: t("home.pipeline") }), el("div", { class: "pipeline" },
+    step(data.jobs.filter(isOpenJob).length, t("stage.jobs"), () => { jobFilters.view = "open"; renderJobs(); goTo("jobs"); }, "pipe-jobs"),
+    stages.map((b) => step(data.apps.filter((a) => a.bucket === b).length, t("stage." + b), () => goTo("applications", "stage-" + b), "pipe-" + b))));
 }
 
 function renderHome() {
   const root = clear($("tab-home"));
-  const o = data.overview;
-  const started = o.jobs.total || o.applications.total;
-  const ready = profileReady();
+  const started = data.overview.jobs.total || data.overview.applications.total;
+  const off = { disabled: !profileReady() };
   const steps = nextSteps();
-  const ranked = Object.values(o.jobs.by_verdict).reduce((a, b) => a + b, 0);
-  const cards = [["jobs", t("home.card_jobs"), o.jobs.total], ["jobs", t("home.card_ranked"), ranked],
-    ["applications", t("home.card_apps"), o.applications.total],
-    ["documents", t("home.card_docs"), data.docs.filter((d) => !isExample(d)).length]];
-  const buckets = o.applications.by_bucket;
-  const bucketLine = BUCKETS.filter((b) => buckets[b]).map((b) => `${bucketLabel(b)}: ${buckets[b]}`).join(" · ");
-  add(root, el("h2", { text: t("nav.home") }), setupChecklist(),
-    steps.length ? el("div", { class: "card next" }, el("h3", { text: t("next.title") }),
-      el("ul", {}, steps.map((s) => el("li", {}, button(s.text, s.go, "linklike" + (s.urgent ? " urgent" : "")))))) : null,
-    started ? null : el("div", { class: "card howto" }, el("h3", { text: t("home.howto") }),
-      el("ol", {}, ["home.howto1", "home.howto2", "home.howto3"].map((k) => el("li", { text: t(k) })))),
-    el("div", { class: "cards" }, cards.map(([tab, label, n]) => el("a", { class: "card stat", href: "#" + tab },
-      el("span", { class: "num", text: String(n) }), el("span", { class: "label", text: label })))),
-    el("p", { class: "muted", text: (bucketLine ? bucketLine + " · " : "") + t("home.spent", { amount: money(data.runs.total_cost_usd) }) }),
-    el("h3", { text: t("home.quick") }),
-    el("p", { class: "muted", text: ready ? t("home.note") : t("home.need_profile") }));
+  const shown = homeState.moreSteps ? steps : steps.slice(0, STEPS_SHOWN);
+  const guide = el("div", {}, el("h3", { text: t("home.first_title") }),
+    el("ol", { class: "first" }, ["home.first_1", "home.first_2", "home.first_3"].map((k) => el("li", { text: t(k) }))));
+  const todo = el("div", {}, el("h3", { text: t("next.title") }), !steps.length ? el("p", { class: "muted", text: t("next.none") })
+    : el("ul", { class: "steps" }, shown.map((s) => el("li", { class: s.urgent ? "urgent" : "" }, el("button", { type: "button", onclick: s.go }, svg(s.icon), s.text)))),
+    steps.length > shown.length ? button(t("next.more", { n: steps.length - shown.length }), () => { homeState.moreSteps = true; renderHome(); }, "quiet small") : null);
+  add(root, el("div", { class: "page-head" }, el("h2", { tabindex: "-1", text: t("nav.home") })), setupChecklist(),
+    el("div", { class: "home-top" }, topCard(), started ? todo : guide), started ? pipeline() : null);
 
-  const field = (key, props) => el("input", { "data-key": "home-" + key, value: homeState[key],
-    oninput: (e) => { homeState[key] = e.target.value; }, ...props });
-  const allCb = el("input", { type: "checkbox", onchange: (e) => { homeState.all = e.target.checked; } });
-  allCb.checked = homeState.all;
-  const off = { disabled: !ready };
-  const action = (title, desc, ...controls) => el("div", { class: "action" }, el("h4", { text: title }), el("p", { text: desc }), controls);
-  const options = el("details", { open: homeState.optionsOpen, ontoggle: (e) => { homeState.optionsOpen = e.target.open; } },
-    el("summary", { text: t("home.options") }),
-    el("label", { class: "opt" }, allCb, t("home.rank_all")),
-    el("label", { class: "opt" }, t("home.rank_limit"), field("limit", { type: "number", min: "1", max: "100", class: "num-input" })),
-    el("label", { class: "opt" }, t("home.rank_top"), field("top", { type: "number", min: "1", max: "50", class: "num-input" })));
-  root.append(el("div", { class: "actions" },
-    action(t("home.scrape"), t("home.scrape_d"),
-      field("focus", { type: "text", maxlength: "80", "aria-label": t("home.focus_ph"), placeholder: t("home.focus_ph") }),
-      el("div", { class: "row-actions" }, button(t("home.scrape_btn"), () => {
-        const f = cleanText(homeState.focus);
-        if (f && !/^[\p{L}\p{N} +#-]{1,80}$/u.test(f)) { toast(t("home.focus_bad"), true); return; }
-        paidRun("scrape", f, t("home.scrape"));
-      }, "primary", off), paidButton(t("home.health"), "scrape", "health", "", off))),
-    action(t("home.rank"), t("home.rank_d"), options, button(t("home.rank_btn"), () => {
-      const a = rankArgs();
-      if (a !== null) paidRun("rank", a, t("home.rank"));
-    }, "primary", { ...off, "data-key": "home-rank" })),
-    action(t("home.apply"), t("home.apply_d"),
-      field("url", { type: "url", "aria-label": t("home.url_ph"), placeholder: t("home.url_ph") }),
-      button(t("home.apply_btn"), () => {
-        const u = homeState.url.trim();
-        if (!u) { toast(t("home.url_empty"), true); return; }
-        if (!isHttp(u)) { toast(t("home.url_bad"), true); return; }
-        paidRun("apply", u, t("home.apply"));
-      }, "primary", off)),
-    action(t("home.upskill"), t("home.upskill_d"), paidButton(t("home.upskill_btn"), "upskill", "", "primary", off)),
-    action(t("home.report"), t("home.report_d"), paidButton(t("home.report_btn"), "html-report", "", "primary"))));
+  const tool = (title, desc, control) => el("div", { class: "tool" }, el("div", { class: "what" }, el("h4", { text: title }), el("p", { text: desc })), control);
+  const form = (submit, ...children) => el("form", { onsubmit: (e) => { e.preventDefault(); submit(); } }, children);
+  root.append(el("section", { class: "section" }, el("h3", { text: t("home.tools") }),
+    profileReady() ? null : el("p", { class: "notice", text: t("home.need_profile") }),
+    el("div", { class: "tools" },
+      tool(t("home.scrape"), t("home.scrape_d"), form(searchJobs,
+        homeField("focus", { type: "text", maxlength: "80", "aria-label": t("home.focus_ph"), placeholder: t("home.focus_ph") }),
+        claudeButton(t("home.scrape_btn"), { type: "submit", ...off, "data-key": "home-scrape" }))),
+      tool(t("home.apply"), t("home.apply_d"), form(applyFromLink,
+        homeField("url", { type: "text", inputmode: "url", "aria-label": t("home.url_ph"), placeholder: t("home.url_ph") }),
+        el("button", { type: "submit", "data-key": "home-apply", text: t("send.btn") }))),
+      disclosure("home-more", t("home.more_tools"),
+        tool(t("home.upskill"), t("home.upskill_d"), paidButton(t("home.upskill_btn"), "upskill", "", "", off)),
+        tool(t("home.report"), t("home.report_d"), paidButton(t("home.report_btn"), "html-report", "", "")),
+        tool(t("home.health"), t("home.health_d"), paidButton(t("home.health"), "scrape", "health", "", off))))));
 }
 
 // ---------------------------------------------------------------- Jobs
-const jobFilters = { q: "", status: "", verdict: "", sort: "score", onlyRanked: false, hideDone: true };
+const jobFilters = { view: "open", q: "", status: "", verdict: "", sort: "score" };
+const JOB_VIEWS = { open: isOpenJob, all: () => true, skipped: (j) => j.status === "skipped" };
 let selectedJob = null;
 let jobRowsShown = ROWS_STEP;
 let searchTimer = null;
 
+function openJob(key) {
+  Object.assign(jobFilters, { q: "", status: "", verdict: "", sort: "score" });
+  if (!JOB_VIEWS[jobFilters.view](data.jobs.find((j) => j.key === key) || {})) jobFilters.view = "all";
+  selectedJob = key;
+  renderJobs();
+  goTo("jobs", "job-" + key);
+}
+
 function renderJobs() {
   const root = clear($("tab-jobs"));
-  root.append(el("h2", { text: t("nav.jobs") }));
+  const off = { disabled: !profileReady() };
+  const fresh = data.jobs.filter(isNewJob).length;
+  add(root, el("div", { class: "page-head" }, el("h2", { tabindex: "-1", text: t("nav.jobs") }),
+    data.jobs.length ? [paidButton(t("home.scrape"), "scrape", "", "", { ...off, "data-key": "jobs-scrape" }),
+      claudeButton(fresh > 1 ? t("jobs.rank_n", { n: fresh }) : t("home.rank"), { ...off, "data-key": "jobs-rank",
+        onclick: () => { const a = rankArgs(); if (a !== null) paidRun("rank", a, t("home.rank")); } })] : null));
   if (!data.jobs.length) {
     root.append(el("div", { class: "empty" }, el("p", { text: t("jobs.empty") }),
       profileReady() ? paidButton(t("home.scrape"), "scrape", "", "primary")
@@ -463,74 +588,124 @@ function renderJobs() {
   }
   const rerender = () => { jobRowsShown = ROWS_STEP; renderJobRows(); };
   const select = (key, label, options) => {
-    const s = el("select", { "data-key": "jobs-" + key, "aria-label": label, onchange: (e) => { jobFilters[key] = e.target.value; rerender(); } },
+    const s = el("select", { "data-key": "jobs-" + key, "aria-label": label, onchange: (e) => { jobFilters[key] = e.target.value; rerender(); syncFilters(); } },
       options.map(([v, text]) => el("option", { value: v, text })));
     s.value = jobFilters[key];
     if (s.selectedIndex < 0) { jobFilters[key] = options[0][0]; s.value = jobFilters[key]; }
     return s;
   };
-  const check = (key, label) => {
-    const cb = el("input", { type: "checkbox", "data-key": "jobs-" + key, onchange: (e) => { jobFilters[key] = e.target.checked; rerender(); } });
-    cb.checked = jobFilters[key];
-    return el("label", { class: "check" }, cb, label);
-  };
   const distinct = (field) => [...new Set(data.jobs.map((j) => j[field]).filter(Boolean))];
-  root.append(el("div", { class: "filters" },
+  const views = el("div", { class: "segmented", role: "group", "aria-label": t("jobs.views") }, Object.keys(JOB_VIEWS).map((v) =>
+    button(`${t("jobs.view_" + v)} (${data.jobs.filter(JOB_VIEWS[v]).length})`, () => { jobFilters.view = v; keepFocus(renderJobs); }, "",
+      { "data-key": "jobs-view-" + v, "aria-pressed": String(jobFilters.view === v) })));
+  const allCb = el("input", { type: "checkbox", onchange: (e) => { homeState.all = e.target.checked; } });
+  allCb.checked = homeState.all;
+  const reset = button(t("jobs.clear"), () => { Object.assign(jobFilters, { status: "", verdict: "" }); renderJobs(); focusKey("open-jobs-filters"); }, "small");
+  const filters = disclosure("jobs-filters", t("jobs.filters"),
+    el("div", { class: "filter-row" },
+      select("verdict", t("jobs.h_fit"), [["", t("jobs.all_verdicts")], ...distinct("rank_verdict").map((v) => [v, verdictLabel(v)])]),
+      select("status", t("jobs.h_status"), [["", t("jobs.all_status")], ...distinct("status").map((s) => [s, jobStatusLabel(s)])]), reset));
+  const syncFilters = () => {
+    const n = [jobFilters.status, jobFilters.verdict].filter(Boolean).length;
+    filters.firstChild.textContent = n ? t("jobs.filters_n", { n }) : t("jobs.filters");
+    reset.classList.toggle("hidden", !n);
+  };
+  syncFilters();
+  add(root, el("div", { class: "filters" }, views,
     el("input", { type: "search", "data-key": "jobs-q", "aria-label": t("jobs.search"), placeholder: t("jobs.search"), value: jobFilters.q,
       oninput: (e) => { jobFilters.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(rerender, 150); } }),
-    select("sort", t("jobs.sort"), [["score", t("jobs.sort_score")], ["deadline", t("jobs.sort_deadline")], ["seen", t("jobs.sort_seen")]]),
-    select("status", t("jobs.h_status"), [["", t("jobs.all_status")], ...distinct("status").map((s) => [s, jobStatusLabel(s)])]),
-    select("verdict", t("jobs.h_fit"), [["", t("jobs.all_verdicts")], ...distinct("rank_verdict").map((v) => [v, verdictLabel(v)])]),
-    check("onlyRanked", t("jobs.only_ranked")), check("hideDone", t("jobs.hide_done"))));
-  root.append(el("div", { class: "split", id: "jobs-split" }, el("div", { class: "main", id: "jobs-main" }),
-    el("section", { id: "job-detail", tabindex: "-1", "aria-label": t("jobs.detail") })));
+    select("sort", t("jobs.sort"), [["score", t("jobs.sort_score")], ["deadline", t("jobs.sort_deadline")], ["seen", t("jobs.sort_seen")]])),
+    el("div", { class: "row-actions" }, filters,
+      disclosure("jobs-options", t("home.rank") + ": " + t("home.options").toLowerCase(), el("div", { class: "filter-row" },
+        el("label", { class: "opt" }, allCb, t("home.rank_all")),
+        el("label", { class: "opt" }, t("home.rank_limit"), homeField("limit", { type: "number", min: "1", max: "100", class: "num-input", placeholder: "10" })),
+        el("label", { class: "opt" }, t("home.rank_top"), homeField("top", { type: "number", min: "1", max: "50", class: "num-input", placeholder: "5" }))))),
+    el("div", { class: "split", id: "jobs-split", onkeydown: jobKeys },
+      el("div", { class: "main" }, el("p", { class: "muted", id: "jobs-count", role: "status" }), el("div", { id: "jobs-main" })),
+      el("section", { id: "job-detail", tabindex: "-1", "aria-label": t("jobs.detail") })));
   renderJobRows();
   renderJobDetail();
 }
 
 function filteredJobs() {
   const q = jobFilters.q.trim().toLowerCase();
-  const jobs = data.jobs.filter((j) =>
+  const jobs = data.jobs.filter((j) => JOB_VIEWS[jobFilters.view](j) &&
     (!q || [j.title, j.company, j.location].join(" ").toLowerCase().includes(q)) &&
     (!jobFilters.status || j.status === jobFilters.status) &&
-    (!jobFilters.hideDone || jobFilters.status || (j.status !== "skipped" && j.status !== "expired")) &&
-    (!jobFilters.verdict || j.rank_verdict === jobFilters.verdict) &&
-    (!jobFilters.onlyRanked || (j.rank_score !== undefined && j.rank_score !== null)));
+    (!jobFilters.verdict || j.rank_verdict === jobFilters.verdict));
   if (jobFilters.sort === "deadline") {
     // open deadlines first, soonest on top; then no deadline; then closed
     const rank = (j) => { const n = daysUntil(j.deadline); return n === null ? 1e6 : n < 0 ? 2e6 - n : n; };
     jobs.sort((a, b) => rank(a) - rank(b));
   } else if (jobFilters.sort === "seen") {
     jobs.sort((a, b) => String(b.first_seen || "").localeCompare(String(a.first_seen || "")));
-  }
+  } else jobs.sort((a, b) => fitOrder(b) - fitOrder(a));
   return jobs;
 }
 
 function jobChips(j) {
   return [
     j.tracked_status ? chip(t("jobs.tracked", { status: statusLabel(j.tracked_status) }), "c-info") : null,
+    !j.tracked_status && j.status && j.status !== "ranked" && !(isNewJob(j) && !hasScore(j)) ? chip(jobStatusLabel(j.status)) : null,
     j.location_verdict === "FAIL" ? chip(t("jobs.location_fail"), "c-bad") : j.location_verdict === "FLAG" ? chip(t("jobs.location_flag"), "c-warn") : null,
     j.language_gate === "FAIL" ? chip(t("jobs.language_fail"), "c-bad") : j.language_gate === "FLAG" ? chip(t("jobs.language_flag"), "c-warn") : null,
     guardKind(j.guard) === "warn" ? chip(t("jobs.guard_chip"), "c-bad") : null,
   ].filter(Boolean);
 }
-function fitCell(j) {
-  const badge = scoreBadge(j.rank_score, j.rank_verdict);
-  if (badge) return [badge, el("div", { class: "muted small-text", text: verdictLabel(j.rank_verdict) })];
-  return j.fit ? el("span", { class: "muted", text: t("jobs.guess", { fit: known("fit.", String(j.fit).toLowerCase()) }) }) : el("span", { class: "muted", text: "—" });
+
+const hasScore = (j) => j.rank_score !== undefined && j.rank_score !== null && j.rank_score !== "";
+// Score and one word, like the corner of a playing card. Dashed while the job has only a quick guess.
+function fitIndex(j, big) {
+  const cls = "index" + (big ? " big" : "");
+  if (hasScore(j)) {
+    const n = Number(j.rank_score);
+    const verdict = String(j.rank_verdict || "");
+    const word = hasMessage("short." + verdict) ? t("short." + verdict) : verdict;
+    const colour = { "Strong Fit": "f-good", "Good Fit": "f-info", "Moderate Fit": "f-warn", "Weak Fit": "f-low", "Poor Fit": "f-low" }[verdict]
+      || (n >= STRONG_SCORE ? "f-good" : n >= 60 ? "f-info" : n >= 45 ? "f-warn" : "f-low");
+    return el("div", { class: cls + " " + colour, title: verdict ? verdictLabel(verdict) : null },
+      el("span", { class: "n", text: String(j.rank_score) }), el("span", { class: "w", text: word }));
+  }
+  const fit = String(j.fit || "").toLowerCase();
+  const guess = hasMessage("fit." + fit);
+  return el("div", { class: cls + " guess", title: guess ? t("jobs.guess", { fit: t("fit." + fit) }) : null },
+    el("span", { class: "w", text: guess ? t("short." + fit) : t("short.none") }), guess ? el("span", { class: "small-text", text: t("short.none").toLowerCase() }) : null);
 }
 
+const isWide = () => !narrow();
 function selectJob(key) {
   selectedJob = key;
-  document.querySelectorAll("#jobs-main tr[data-job]").forEach((tr) => markRow(tr));
+  document.querySelectorAll("#jobs-main [data-job]").forEach(markRow);
   renderJobDetail();
-  const box = $("job-detail");
-  if (narrow()) { box.scrollIntoView(); box.focus({ preventScroll: true }); }
+  if (key && narrow()) { $("main-content").scrollIntoView(); $("job-detail").focus({ preventScroll: true }); }
 }
-function markRow(tr) {
-  const on = tr.dataset.job === selectedJob;
-  tr.classList.toggle("selected", on);
-  tr.querySelector(".row-title").setAttribute("aria-pressed", String(on));
+function closeJob() {
+  const k = selectedJob;
+  selectJob(null);
+  if (!focusKey("job-" + k)) focusHeading();
+}
+function markRow(row) {
+  const on = row.dataset.job === selectedJob;
+  row.classList.toggle("selected", on);
+  row.querySelector(".row-title").setAttribute("aria-pressed", String(on));
+}
+
+// Quick triage from the list or the open job. No key starts Claude.
+function jobKeys(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest("input, select, textarea, summary")) return;
+  const rows = [...document.querySelectorAll("#jobs-main [data-job]")];
+  const row = e.target.closest("[data-job]");
+  const key = row ? row.dataset.job : selectedJob;
+  const job = data.jobs.find((j) => j.key === key);
+  const k = e.key.toLowerCase();
+  if ((k === "arrowdown" || k === "arrowup") && row) {
+    const next = rows[rows.indexOf(row) + (k === "arrowdown" ? 1 : -1)];
+    if (next) { if (selectedJob && isWide()) selectJob(next.dataset.job); next.querySelector(".row-title").focus(); }
+  } else if (k === "x" && job && job.status !== "skipped") setJobStatus(key, "skipped");
+  else if (k === "o" && job && isHttp(job.url)) window.open(job.url, "_blank", "noopener,noreferrer");
+  else if (k === "escape" && selectedJob) closeJob();
+  else return;
+  e.preventDefault();
 }
 
 function renderJobRows() {
@@ -538,21 +713,24 @@ function renderJobRows() {
   if (!main) return;
   clear(main);
   const jobs = filteredJobs();
-  if (!jobs.length) { main.append(el("div", { class: "empty", text: t("jobs.no_match") })); return; }
+  $("jobs-count").textContent = jobs.length ? t(jobs.length === 1 ? "jobs.count_one" : "jobs.count", { n: jobs.length })
+    : t(jobFilters.view === "open" && !jobFilters.q && !jobFilters.status && !jobFilters.verdict ? "jobs.none_open" : "jobs.no_match");
+  if (!jobs.length) return;
   const rows = jobs.slice(0, jobRowsShown).map((j) => {
     const chips = jobChips(j);
-    const tr = el("tr", { class: "clickable", "data-job": j.key, onclick: () => selectJob(j.key) },
-      el("td", {}, el("button", { type: "button", class: "row-title", "data-key": "job-" + j.key, text: j.title || t("jobs.untitled") }),
-        el("div", { class: "muted small-text", text: [j.company, j.location].filter(Boolean).join(" · ") }),
+    const row = el("li", { class: "job", "data-job": j.key, onclick: () => { if (!String(window.getSelection())) selectJob(j.key); } }, fitIndex(j),
+      el("div", { class: "body" }, el("button", { type: "button", class: "row-title", "data-key": "job-" + j.key, text: j.title || t("jobs.untitled") }),
+        el("div", { class: "muted", text: [j.company, j.location].filter(Boolean).join(", ") }),
         chips.length ? el("div", { class: "chips" }, chips) : null),
-      el("td", {}, fitCell(j)), el("td", {}, deadlineCell(j.deadline)),
-      el("td", { class: "extra", text: jobStatusLabel(j.status) }), el("td", { class: "extra nowrap", text: fmtDay(j.first_seen) }));
-    markRow(tr);
-    return tr;
+      j.deadline ? el("div", { class: "when" }, deadlineChip(j.deadline)) : null);
+    markRow(row);
+    return row;
   });
-  add(main, el("p", { class: "muted", role: "status", text: t(jobs.length === 1 ? "jobs.count_one" : "jobs.count", { n: jobs.length }) }),
-    table([t("jobs.h_job"), t("jobs.h_fit"), t("jobs.h_deadline"), t("jobs.h_status"), t("jobs.h_seen")], rows, "jobs-table"),
-    jobs.length > jobRowsShown ? button(t("jobs.more", { n: jobs.length - jobRowsShown }), () => { jobRowsShown += ROWS_STEP; renderJobRows(); }, "more") : null);
+  add(main, el("ul", { class: "job-list" }, rows),
+    jobs.length > jobRowsShown ? button(t("jobs.more", { n: jobs.length - jobRowsShown }), () => {
+      const first = jobs[jobRowsShown].key;
+      jobRowsShown += ROWS_STEP; renderJobRows(); focusKey("job-" + first);
+    }, "more-rows") : null, el("p", { class: "muted keys", text: t("jobs.keys") }));
 }
 
 // posting_guard's result: "clean...", a warning line, {verdict, findings}, or a note that it could not run
@@ -571,47 +749,57 @@ function renderJobDetail() {
   $("jobs-split").classList.toggle("with-detail", !!j);
   box.className = j ? "detail" : "hidden";
   if (!j) return;
-  const list = (title, items) => (Array.isArray(items) && items.length
-    ? [el("h3", { text: title }), el("ul", {}, items.map((i) => el("li", { text: String(i) })))] : null);
-  const gate = (verdict, note) => ({ FAIL: t("jobs.gate_fail"), FLAG: t("jobs.gate_flag") }[verdict]
-    ? el("p", { text: (verdict === "FAIL" ? t("jobs.gate_fail") : t("jobs.gate_flag")) + (note ? " — " + note : "") }) : null);
-  const language = gate(j.language_gate, j.language_note);
-  const place = gate(j.location_verdict, j.location_note);
+  const block = (title, body) => (body && body.length ? el("div", { class: "block" }, el("h4", { text: title }), body) : null);
+  const gate = (verdict, note) => (["FAIL", "FLAG"].includes(verdict)
+    ? [el("p", { text: t(verdict === "FAIL" ? "jobs.gate_fail" : "jobs.gate_flag") }), note ? el("p", { class: "muted", text: note }) : null] : null);
   const guard = guardKind(j.guard);
   const facts = [j.employment_type ? cleanText(String(j.employment_type).replace(/_/g, " ")) : null,
-    j.posted_date ? t("jobs.posted", { date: fmtDay(j.posted_date) }) : null, j.portal ? String(j.portal).replace(/-search$/, "") : null].filter(Boolean);
+    j.posted_date ? t("jobs.posted", { date: fmtDay(j.posted_date) }) : null, j.first_seen ? t("jobs.seen_on", { date: fmtDay(j.first_seen) }) : null,
+    j.portal ? String(j.portal).replace(/-search$/, "") : null].filter(Boolean);
   const ready = { disabled: !profileReady() };
+  const evaluate = isHttp(j.url) ? paidButton(t("jobs.evaluate"), "evaluate", j.url, "", { ...ready, "data-key": "job-evaluate" }) : null;
+  const tailored = isHttp(j.url) ? paidButton(t(j.tracked_status ? "jobs.apply_again" : "jobs.apply"), "apply", j.url, "", { ...ready, "data-key": "job-tailored" }) : null;
+  const scored = hasScore(j);
   add(box,
-    el("div", { class: "detail-head" }, el("h3", { class: "detail-title", text: j.title || t("jobs.untitled") }),
-      button("×", () => { const k = selectedJob; selectJob(null); focusKey("job-" + k); }, "small", { "aria-label": t("common.close") })),
-    el("p", { class: "muted", text: [j.company, j.location].filter(Boolean).join(" · ") }),
-    facts.length ? el("p", { class: "muted", text: facts.join(" · ") }) : null,
-    el("div", { class: "fit-line" }, fitCell(j), j.deadline ? [t("jobs.h_deadline") + ": ", deadlineCell(j.deadline)] : null),
+    button(t("jobs.back"), closeJob, "small back"),
+    el("div", { class: "detail-head" }, fitIndex(j, true),
+      el("div", { class: "body" }, el("h3", { class: "detail-title", text: j.title || t("jobs.untitled") }),
+        el("p", { class: "muted", text: [j.company, j.location].filter(Boolean).join(", ") })),
+      button("×", closeJob, "small quiet", { "aria-label": t("common.close") })),
+    el("div", { class: "chips" }, j.deadline ? deadlineChip(j.deadline) : null, facts.map((f) => chip(f))),
     guard === "warn" ? el("div", { class: "notice bad", text: t("jobs.guard_warn") }) : null,
     guard === "unchecked" ? el("p", { class: "muted", text: t("jobs.guard_unchecked") }) : null,
-    j.tracked_status ? el("div", { class: "notice" }, t("jobs.tracked", { status: statusLabel(j.tracked_status) })) : null,
+    j.tracked_status ? el("div", { class: "notice info" }, t("jobs.tracked", { status: statusLabel(j.tracked_status) })) : null,
     el("div", { class: "row-actions" },
-      j.tracked_status ? button(t("jobs.view_app"), () => goTo("applications", "app-" + j.tracked_index), "primary small") : null,
-      extLink(j.url, t("jobs.open")),
-      isHttp(j.url) ? paidButton(t("jobs.evaluate"), "evaluate", j.url, "small", { ...ready, "data-key": "job-evaluate" }) : null,
-      isHttp(j.url) ? paidButton(j.tracked_status ? t("jobs.apply_again") : t("jobs.apply"), "apply", j.url,
-        j.tracked_status ? "small" : "primary small", { ...ready, "data-key": "job-apply" }) : null,
-      j.status === "skipped" ? button(t("jobs.restore"), () => setJobStatus(j.key, "new"))
-        : button(t("jobs.skip"), () => setJobStatus(j.key, "skipped"))),
-    list(t("jobs.strengths"), j.strengths), list(t("jobs.gaps"), j.gaps),
-    language ? [el("h3", { text: t("jobs.languages") }), language] : null,
-    place ? [el("h3", { text: t("jobs.location") }), place] : null);
+      j.tracked_status ? button(t("jobs.view_app"), () => openApp(j.tracked_index), "primary")
+        : isHttp(j.url) ? button(t("send.btn"), () => openApply(j), "primary", { "data-key": "job-apply" }) : null,
+      extLink(j.url, t("jobs.open"), "btn"), scored ? null : evaluate,
+      button(t(j.status === "skipped" ? "jobs.restore" : "jobs.skip"), () => setJobStatus(j.key, j.status === "skipped" ? "new" : "skipped"), "", { "data-key": "job-skip" })),
+    tailored ? disclosure("job-more", t("common.more"), el("div", { class: "row-actions" }, scored ? evaluate : null, tailored)) : null,
+    block(t("jobs.strengths"), signs(j.strengths, "plus", "check")), block(t("jobs.gaps"), signs(j.gaps, "minus", "dash")),
+    block(t("jobs.languages"), gate(j.language_gate, j.language_note)), block(t("jobs.location"), gate(j.location_verdict, j.location_note)));
 }
 
+// After dismissing a job the next one takes its place, so a pile can be worked through without going back.
 async function setJobStatus(key, status) {
+  const list = filteredJobs().map((j) => j.key);
+  const at = list.indexOf(key);
+  const wasOpen = selectedJob !== null;
   try {
     await api("POST", "/api/jobs/" + encodeURIComponent(key) + "/status", { status });
-    if (status === "skipped") {
-      if (selectedJob === key && jobFilters.hideDone) selectedJob = null;
-      toast(t("jobs.skipped"), null, { text: t("common.undo"), onclick: () => setJobStatus(key, "new") });
-    } else toast(t("jobs.restored"));
-    await refreshData();
-  } catch (e) { toast(errMsg(e), true); }
+  } catch (e) { toast(errMsg(e), true); return; }
+  const job = data.jobs.find((j) => j.key === key);
+  if (job) job.status = status;
+  if (status === "skipped") {
+    toast(t("jobs.skipped"), null, { text: t("common.undo"), onclick: () => setJobStatus(key, "new") });
+  } else { toast(t("jobs.restored")); selectedJob = key; }
+  const left = filteredJobs().map((j) => j.key);
+  let target = key;
+  if (!left.includes(key)) target = at < 0 ? null : list.slice(at + 1).find((k) => left.includes(k)) || left[left.length - 1] || null;
+  selectedJob = wasOpen || status !== "skipped" ? target : null;
+  renderJobs();
+  if (currentTab() === "jobs" && !(target && focusKey("job-" + target))) { if (selectedJob) $("job-detail").focus(); else focusHeading(); }
+  await refreshData();
 }
 
 // ---------------------------------------------------------------- Applications
@@ -623,8 +811,9 @@ async function saveApp(a, change) {
     const r = await api("PUT", "/api/applications",
       { index: a.index, date: a.date, company: a.company, role: a.role, prev_status: a.status, ...change });
     pendingStatus.delete(appId(a));
-    toast(change.note ? t("apps.note_saved") : r.date_updated ? t("apps.status_sent", { date: fmtDay(r.date_updated) }) : t("apps.status_updated"));
+    toast(change.cv ? t("send.changed") : change.note ? t("apps.note_saved") : r.date_updated ? t("apps.status_sent", { date: fmtDay(r.date_updated) }) : t("apps.status_updated"));
     await refreshData();
+    if (change.status && !focusKey("app-" + a.index)) focusHeading();  // it may have moved to the folded "closed" group
     return true;
   } catch (e) {
     toast(errMsg(e), true);
@@ -654,7 +843,7 @@ async function openFolder(a) {
     const viewer = el("div", { class: "folder-viewer" }, el("div", { class: "empty", text: t("apps.pick_file") }));
     const list = files.length
       ? el("ul", { class: "doc-list" }, files.map((f) => el("li", {}, el("span", { class: "name", text: f.name }),
-        button(t("apps.view"), () => clear(viewer).append(fileViewer(f.path, f.name)), "small", { "aria-label": t("apps.view") + " " + f.name }))))
+        button(t("docs.view"), () => clear(viewer).append(fileViewer(f.path, f.name)), "small", { "aria-label": t("docs.view") + " " + f.name }))))
       : el("p", { class: "muted", text: t("apps.folder_empty") });
     openModal(t("apps.folder_title", { company: a.company, role: a.role }),
       el("div", { class: "folder-view" }, el("div", { class: "folder-list" }, list), viewer), { wide: true });
@@ -696,8 +885,9 @@ async function mailAction(body, done) {
 }
 
 function mailLine(m, extra) {
-  return el("li", {}, el("div", {}, el("span", { class: "muted nowrap", text: fmtDay(m.date) }), " ", el("strong", { text: signalLabel(m.signal) }), " · ", m.subject),
-    el("div", { class: "muted" }, m.summary ? m.summary + " " : "", t("mail.from", { name: m.from }), " · ", gmailLink(m), extra ? [" · ", extra] : null));
+  return el("li", {}, el("div", {}, el("span", { class: "muted nowrap", text: fmtDay(m.date) }), " ", el("strong", { text: signalLabel(m.signal) })),
+    el("div", { text: m.summary || m.subject }), m.summary ? el("div", { class: "muted small-text", text: m.subject }) : null,
+    el("div", { class: "mail-meta small-text" }, el("span", { text: t("mail.from", { name: m.from }) }), gmailLink(m), extra));
 }
 
 // The evolution of one application: sent, every email about it, and where it stands now.
@@ -719,8 +909,8 @@ function mailProposals() {
     const a = data.apps[p.index];
     const m = (data.mail.apps[p.index] || []).find((x) => x.id === p.id);
     if (!a || !m) return null;
-    return el("li", {}, el("div", {}, el("strong", { text: a.company }), " · " + a.role + ": ", statusLabel(String(a.status).toLowerCase()), " → ", el("strong", { text: statusLabel(p.status) })),
-      el("div", { class: "muted" }, fmtDay(m.date) + " · " + (m.summary || m.subject) + " ", gmailLink(m)),
+    return el("li", {}, el("strong", { text: t("mail.proposal", { company: a.company, role: a.role, from: statusLabel(String(a.status).toLowerCase()).toLowerCase(), to: statusLabel(p.status).toLowerCase() }) }),
+      el("div", { class: "mail-meta" }, el("span", { text: fmtDay(m.date) }), el("span", { text: m.summary || m.subject }), gmailLink(m)),
       el("div", { class: "row-actions" },
         button(t("mail.accept", { status: statusLabel(p.status) }), () => mailAction({ action: "accept", ids: [p.id], status: p.status }, t("apps.status_updated")), "primary small", { "data-key": "mail-yes-" + p.id }),
         button(t("mail.keep"), () => mailAction({ action: "dismiss", ids: [p.id] }), "small")));
@@ -749,13 +939,19 @@ function mailFound() {
     cb.checked = !mailSkipped.has(id);
     const input = (k, label) => el("input", { type: "text", maxlength: "80", placeholder: label, "aria-label": label, "data-key": `mail-${k}-${id}`,
       value: (mailNames[id] || {})[k] || "", oninput: (e) => { mailNames[id] = { ...mailNames[id], [k]: e.target.value }; count(); } });
-    const pick = data.apps.length ? el("select", { "data-key": "mail-to-" + id, "aria-label": t("mail.assign"), onchange: (e) => {
-      const a = data.apps[Number(e.target.value)];
+    // linked with the button, not on change: arrow keys fire "change" on every step
+    const link = button(t("mail.assign_btn"), () => {
+      const a = data.apps[Number(pick.value)];
       if (a) mailAction({ action: "assign", ids: ids(g), index: a.index, company: a.company, role: a.role }, t("mail.assigned", { company: a.company }));
-    } }, el("option", { value: "", text: t("mail.assign") }), data.apps.map((a) => el("option", { value: String(a.index), text: a.company + " · " + a.role }))) : null;
-    return el("li", {}, el("div", { class: "found-head" }, cb,
+    }, "primary small hidden");
+    const pick = data.apps.length ? el("select", { "data-key": "mail-to-" + id, "aria-label": t("mail.assign"), onchange: () => link.classList.toggle("hidden", !pick.value) },
+      el("option", { value: "", text: t("mail.assign") }), data.apps.map((a) => el("option", { value: String(a.index), text: a.company + ", " + a.role }))) : null;
+    return el("li", {}, el("div", { class: "found-head" }, el("label", { class: "tick" }, cb),
       el("div", { class: "grow" }, g.company ? el("strong", { text: g.company }) : input("company", t("mail.company")), " ", g.role ? el("span", { text: g.role }) : input("role", t("mail.role"))),
-      el("span", { class: "chip c-info", text: statusLabel(g.status) }), pick,
+      el("span", { class: "chip c-info", text: statusLabel(g.status) }), pick, link,
+      g.company && g.role && !["rejected", "hired"].includes(g.status) ? button(t("close.btn"), () => askClosed(g.company, g.role, g.status === "offer", (status) =>
+        mailAction({ action: "create", groups: [{ ids: ids(g), company: g.company, role: g.role, status }] }, t("close.done", { company: g.company }))),
+      "small", { "data-key": "mail-close-" + id, "aria-label": `${t("close.btn")}: ${g.company}, ${g.role}` }) : null,
       button(t("mail.ignore"), () => mailAction({ action: "ignore", ids: ids(g) }, t("mail.ignored")), "small", { "aria-label": t("mail.ignore") + ": " + (g.company || g.messages[0].subject) })),
       !g.company || !g.role ? el("ol", { class: "timeline small-text" }, g.messages.map((m) => mailLine(m)))
         : el("details", { class: "small-text" }, el("summary", { text: t(g.messages.length === 1 ? "mail.n_one" : "mail.n", { n: g.messages.length }) }),
@@ -765,60 +961,121 @@ function mailFound() {
   return [el("h3", { text: t("mail.found_title") }), el("p", { class: "muted", text: t("mail.found_hint") }), el("ul", { class: "mail-list" }, rows), create];
 }
 
-function mailBox() {
+const mailPending = () => data.mail.proposals.length + data.mail.unassigned.length;
+function renderMail() {
+  const root = clear($("tab-mail"));
+  const n = mailPending();
+  const badge = $("mail-badge");
+  badge.classList.toggle("hidden", !n);
+  badge.replaceChildren(String(n), el("span", { class: "sr-only", text: " " + t("mail.pending") }));
   const proposals = mailProposals().filter(Boolean);
   const found = mailFound();
-  if (!proposals.length && !found) return null;
-  return el("section", { class: "card mail-box", tabindex: "-1", "data-key": "mail-box", "aria-label": t("mail.title") },
-    proposals.length ? [el("h3", { text: t("mail.title") }), el("ul", { class: "mail-list" }, proposals)] : null, found);
+  add(root, el("div", { class: "page-head" }, el("h2", { tabindex: "-1", text: t("nav.mail") }),
+    data.mail.last_check ? el("span", { class: "muted", text: t("mail.last", { date: fmtDay(data.mail.last_check) }) }) : null,
+    paidButton(t("mail.check"), "mail", getLang, n ? "" : "primary", { "data-key": "mail-check" })),
+    el("p", { class: "muted", text: t("mail.hint") }),
+    proposals.length ? el("section", { class: "panel mail-panel" }, el("h3", { text: t("mail.title") }), el("ul", { class: "mail-list" }, proposals)) : null,
+    found ? el("section", { class: "panel mail-panel" }, found) : null,
+    n ? null : el("div", { class: "empty section" }, el("p", { text: t(data.mail.last_check ? "mail.none" : "mail.never") }),
+      el("a", { class: "btn", href: "#applications", text: t("nav.applications") })));
+}
+
+// Two clicks to close an application: the reason keeps the rejection figures right.
+function askClosed(company, role, offer, onpick) {
+  const m = openModal(t("close.title", { company }), [el("p", { class: "muted", text: role }), el("p", { text: t("close.why") }),
+    el("div", { class: "choices" }, ["rejected", "no_response", offer ? "offer_declined" : "withdrawn"].map((s) =>
+      button(t("close." + s), () => { m.close(); onpick(s); }, "")))], { closeText: t("common.cancel") });
+}
+function closeApp(a) {
+  askClosed(a.company, a.role, a.bucket === "Offer", async (status) => {
+    if (!await saveApp(a, { status })) return;
+    // a draft gets a new date when it closes, so going back is left to the status menu
+    const back = data.apps[a.index];
+    toast(t("close.done", { company: a.company }), null, a.bucket === "Drafted" || !back ? null
+      : { text: t("common.undo"), onclick: () => saveApp(back, { status: a.status.trim().toLowerCase().replace(/ /g, "_") }) });
+  });
+}
+
+let closedOpen = false;
+function openApp(index) {
+  const a = data.apps[index];
+  if (a && a.bucket === "Rejected/Closed") { closedOpen = true; renderApplications(); }
+  goTo("applications", "app-" + index);
+}
+
+function appCard(a) {
+  const target = cleanText(`${a.company} ${a.role}`);
+  const named = (text) => ({ "aria-label": `${text}: ${a.company}, ${a.role}` });
+  const notes = splitNotes(a.notes);
+  const waiting = ["Drafted", "Active"].includes(a.bucket);
+  const note = button(t("apps.note"), () => openNote(a), "small", { "data-key": "app-note-" + a.index, ...named(t("apps.note")) });
+  const files = [a.cv_pdf ? fileLink(a.cv_pdf, t("apps.cv"), named(t("apps.cv"))) : null, a.cover_pdf ? fileLink(a.cover_pdf, t("apps.cover"), named(t("apps.cover"))) : null];
+  const interview = paidButton(t("apps.interview"), "interview", target, "small", { "data-key": "app-interview-" + a.index, ...named(t("apps.interview")) });
+  const letter = !a.cover_pdf && a.bucket === "Drafted" && isHttp(a.source) ? paidButton(t("send.write_letter"), "letter", a.source, "small", { disabled: !profileReady(), "data-key": "app-letter-" + a.index, ...named(t("send.write_letter")) }) : null;
+  if (a.bucket === "Drafted") {
+    files.unshift(button(t("send.sent"), () => saveApp(a, { status: "applied" }), "primary small", { "data-key": "app-sent-" + a.index, ...named(t("send.sent")) }));
+    files.push(letter);
+  }
+  const first = a.bucket === "Drafted" ? files : a.bucket === "Interview" ? [interview] : [note];
+  const rest = [first === files ? null : [files, letter], first.includes(note) ? null : note,
+    a.cv_pdf && waiting ? button(t("send.copy"), () => copyPath(a.cv_pdf), "small", named(t("send.copy"))) : null,
+    a.cover_pdf && waiting ? button(t("send.copy_letter"), () => copyPath(a.cover_pdf), "small", named(t("send.copy_letter"))) : null,
+    waiting ? button(t(a.cv_pdf ? "send.change" : "send.choose"), () => changeCv(a), "small", { "data-key": "app-cv-" + a.index, ...named(t(a.cv_pdf ? "send.change" : "send.choose")) }) : null,
+    a.folder ? button(t("apps.folder"), () => openFolder(a), "small", { "data-key": "app-folder-" + a.index, ...named(t("apps.folder")) }) : null,
+    extLink(a.source, t("jobs.open"), "btn small", named(t("jobs.open"))), first.includes(interview) ? null : interview,
+    paidButton(t("apps.outcome"), "outcome", target, "small", { "data-key": "app-outcome-" + a.index, ...named(t("apps.outcome")) })];
+  return el("article", { class: "app" },
+    el("div", {}, el("h4", { text: a.role }), el("div", { class: "company", text: a.company }),
+      a.date ? el("div", { class: "muted", text: t(a.bucket === "Drafted" ? "apps.draft_on" : "apps.sent_on", { date: fmtDay(a.date) }) }) : null,
+      a.contact_person ? el("div", { class: "muted", text: t("apps.contact", { name: a.contact_person }) }) : null),
+    (waiting && a.deadline) || a.followup_due ? el("div", { class: "chips" }, waiting && a.deadline ? deadlineChip(a.deadline) : null,
+      a.followup_due ? chip(t("apps.quiet", { n: a.days_quiet }), "c-warn", t("apps.quiet_title")) : null) : null,
+    statusEditor(a), timeline(a),
+    notes.length === 1 ? el("p", { class: "small-text", text: notes[0] })
+      : notes.length ? el("details", { class: "small-text" }, el("summary", { text: notes[notes.length - 1] }), notesList(a.notes)) : null,
+    el("div", { class: "row-actions" }, first,
+      ["Rejected/Closed", "Hired"].includes(a.bucket) ? null : button(t("close.btn"), () => closeApp(a), "small", { "data-key": "app-close-" + a.index, ...named(t("close.btn")) })),
+    disclosure("app-" + appId(a), t("common.more"), el("div", { class: "row-actions" }, rest)));
 }
 
 function renderApplications() {
   const root = clear($("tab-applications"));
-  add(root, el("h2", { text: t("nav.applications") }), el("div", { class: "filters" },
-    paidButton(t("mail.check"), "mail", getLang, "", { "data-key": "mail-check" }),
-    el("span", { class: "muted", text: data.mail.last_check ? t("mail.last", { date: fmtDay(data.mail.last_check) }) : t("mail.hint") })), mailBox());
+  add(root, el("div", { class: "page-head" }, el("h2", { tabindex: "-1", text: t("nav.applications") }),
+    el("a", { class: "btn", href: "#mail", "data-key": "apps-mail" }, svg("mail"), mailPending() ? t("apps.mail_n", { n: mailPending() }) : t("nav.mail"))));
   if (!data.apps.length) {
-    root.append(el("div", { class: "empty" }, el("p", { text: t("apps.empty") }),
+    const found = data.mail.unassigned.length;
+    root.append(el("div", { class: "empty section" }, el("p", { text: found ? t("apps.empty_mail", { n: found }) : t("apps.empty") }),
+      found ? el("a", { class: "btn primary", href: "#mail", text: t("apps.see_mail") }) :
       el("a", { class: "btn primary", href: data.jobs.length ? "#jobs" : "#home", text: data.jobs.length ? t("apps.see_jobs") : t("nav.home") })));
     return;
   }
-  root.append(el("div", { class: "filters" },
-    paidButton(t("apps.followups"), "outcome", "followup", "small"), paidButton(t("apps.stale"), "outcome", "stale", "small"),
-    el("span", { class: "muted", text: t("apps.hint") })));
-  const rows = data.apps.map((a) => {
-    const target = cleanText(`${a.company} ${a.role}`);
-    const notes = splitNotes(a.notes);
-    return el("tr", {},
-      el("td", { class: "nowrap", text: fmtDay(a.date) }),
-      el("td", {}, el("strong", { text: a.role }), el("div", { text: a.company }),
-        a.contact_person ? el("div", { class: "muted small-text", text: t("apps.contact", { name: a.contact_person }) }) : null,
-        notes.length === 1 ? el("div", { class: "muted small-text", text: notes[0] }) : null,
-        notes.length > 1 ? el("details", { class: "small-text" }, el("summary", { text: notes[notes.length - 1] }), notesList(a.notes)) : null,
-        timeline(a)),
-      el("td", {}, statusEditor(a),
-        a.followup_due ? el("div", { class: "chips" }, chip(t("apps.quiet", { n: a.days_quiet }), "c-warn", t("apps.quiet_title"))) : null),
-      el("td", {}, ["Drafted", "Active"].includes(a.bucket) ? deadlineCell(a.deadline) : fmtDay(a.deadline)),
-      el("td", {}, el("div", { class: "row-actions inline" },
-        button(t("apps.note"), () => openNote(a), "small", { "data-key": "app-note-" + a.index }),
-        a.cv_pdf ? fileLink(a.cv_pdf, t("apps.cv")) : null, a.cover_pdf ? fileLink(a.cover_pdf, t("apps.cover")) : null,
-        a.folder ? button(t("apps.folder"), () => openFolder(a), "small", { "data-key": "app-folder-" + a.index }) : null,
-        extLink(a.source, t("jobs.open")),
-        paidButton(t("apps.interview"), "interview", target, "small", { "data-key": "app-interview-" + a.index }),
-        paidButton(t("apps.outcome"), "outcome", target, "small", { "data-key": "app-outcome-" + a.index }))));
-  });
-  root.append(table([t("apps.h_date"), t("apps.h_application"), t("apps.h_status"), t("apps.h_deadline"), t("apps.h_actions")], rows, "apps-table"));
+  const board = el("div", { class: "board" });  // one column per stage in use; a lone stage takes the full width
+  root.append(board);
+  for (const b of ["Drafted", "Active", "Interview", "Offer", "Hired", "Rejected/Closed"]) {
+    const apps = data.apps.filter((a) => a.bucket === b);
+    if (!apps.length) continue;
+    const closed = b === "Rejected/Closed";
+    const head = [el("h3", { text: t("stage." + b), tabindex: closed ? null : "-1", "data-key": closed ? null : "stage-" + b }), " ", el("span", { class: "n", text: String(apps.length) })];
+    const grid = el("div", { class: "app-grid" }, apps.map(appCard));
+    (closed ? root : board).append(closed
+      ? el("details", { class: "stage", open: closedOpen, ontoggle: (e) => { closedOpen = e.target.open; } }, el("summary", { class: "stage-head-closed", "data-key": "stage-" + b }, head), grid)
+      : el("section", { class: "stage s-" + b }, el("div", { class: "stage-head" }, head), grid));
+  }
+  root.append(el("section", { class: "section" }, disclosure("apps-more", t("common.more"), el("div", { class: "row-actions" },
+    paidButton(t("apps.followups"), "outcome", "followup", ""), paidButton(t("apps.stale"), "outcome", "stale", "")))));
 }
 
 // ---------------------------------------------------------------- Documents
 let preview = null;  // {path, modified, node}
 let compilingPath = null;
 const compileLogs = {};
-const isExample = (d) => d.name === "main_example" || d.name === "cover_example";
+const isExample = (d) => !!d.template;
 
 // main_acme_data_analyst -> "Acme data analyst"; the file name stays as the tooltip
 function prettyName(d) {
   if (isExample(d)) return t("docs.example");
+  if (d.kind === "upload") return d.name;
+  if (d.name === "main_example") return t("docs.base_cv");
   const words = d.name.replace(/^(main|cover)_/, "").replace(/_/g, " ").trim();
   return words ? words[0].toUpperCase() + words.slice(1) : d.name;
 }
@@ -838,7 +1095,7 @@ async function compileDoc(d) {
       const expected = d.kind === "cv" ? 2 : 1;
       const wrong = n !== null && n !== expected;
       toast((n === null ? t("docs.compiled") : t(n === 1 ? "docs.compiled_one" : "docs.compiled_n", { n }))
-        + (wrong ? " — " + t(d.kind === "cv" ? "docs.cv_pages" : "docs.cover_pages") : ""), wrong ? "warn" : null);
+        + (wrong ? ". " + t(d.kind === "cv" ? "docs.cv_pages" : "docs.cover_pages") : ""), wrong ? "warn" : null);
     }
   } catch (e) { toast(errMsg(e), true); }
   compilingPath = null;
@@ -848,14 +1105,29 @@ function openLog(d) {
   openModal(t("docs.log_title", { path: d.tex }), el("pre", { class: "logbox", tabindex: "0", text: compileLogs[d.tex] || t("docs.log_empty") }), { wide: true });
 }
 
+// A small drawing of a page: lines of text, a header mark, a folded corner.
+function sheet(d) {
+  const letter = d.kind === "cover_letter";
+  const lines = letter ? "M22 42h40M22 50h40M22 58h40M22 66h32M22 82h16" : "M22 38h40M22 45h34M22 58h40M22 65h40M22 72h28M22 85h36";
+  const s = svgNode("svg", { viewBox: "0 0 84 100", "aria-hidden": "true" });
+  s.append(svgNode("path", { class: "paper", d: "M10 8h50l14 14v86H10z" }), svgNode("path", { class: "paper", d: "M60 8v14h14" }),
+    svgNode("path", { class: "head", d: letter ? "M22 26h16" : "M22 26h26" }), svgNode("path", { class: "ink", d: lines }));
+  return el("div", { class: "sheet" + (d.tex && !d.pdf ? " draft" : "") }, s);
+}
+
 function renderDocuments() {
   const root = $("tab-documents");
-  const previewBox = el("div", { id: "preview", class: "hidden" });
+  const previewBox = el("section", { id: "preview", class: "hidden", "aria-label": t("docs.preview") });
   const showPreview = (path, modified, title, scroll) => {
     // keep the same frame when nothing changed, so a refresh does not send a PDF back to page 1
     if (!preview || preview.path !== path || preview.modified !== modified) preview = { path, modified, title, node: fileViewer(path, title) };
     previewBox.className = "preview";
-    if (preview.node.parentNode !== previewBox) previewBox.replaceChildren(preview.node);
+    if (preview.node.parentNode !== previewBox) {
+      previewBox.replaceChildren(el("div", { class: "preview-head" }, el("h4", { text: title }), el("div", { class: "row-actions" },
+        /\.md$/i.test(path) ? null : fileLink(path, t("docs.open_tab")),
+        button("×", () => { preview = null; renderDocuments(); focusHeading(); }, "small quiet", { "aria-label": t("common.close") }))), preview.node);
+    }
+    main.querySelectorAll(".doc").forEach((n) => n.classList.toggle("open", n.dataset.paths.split("|").includes(path)));
     if (scroll && narrow()) previewBox.scrollIntoView();
   };
   const main = el("div", { class: "main" });
@@ -863,27 +1135,33 @@ function renderDocuments() {
   const item = (d) => {
     const view = d.pdf || d.html || d.md;
     const name = prettyName(d);
-    const btn = (text, onclick, key, extra) => button(text, onclick, "small", { "data-key": `doc-${key}-${d.kind}-${d.name}`, "aria-label": text + ": " + name, ...extra });
-    return el("li", {}, el("span", { class: "name", text: name, title: d.name }), el("span", { class: "muted", text: fmtDay(d.modified) }),
-      el("div", { class: "row-actions inline" },
-        view ? btn(t("docs.view"), () => showPreview(view, d.modified, name, true), "view") : null,
-        view && !d.md ? fileLink(view, t("docs.open_tab")) : null,
-        d.tex ? btn(t("docs.view_source"), () => showPreview(d.tex, d.modified, name, true), "source") : null,
-        d.tex ? btn(compilingPath === d.tex ? t("docs.compiling") : d.pdf ? t("docs.recompile") : t("docs.compile"), () => compileDoc(d), "compile", { "aria-disabled": compilingPath ? "true" : null }) : null,
-        compileLogs[d.tex] ? btn(t("docs.show_log"), () => openLog(d), "log") : null));
+    const btn = (text, onclick, key, extra) => button(text, onclick, "small", { "data-key": `doc-${key}-${d.kind}-${d.path || d.name}`, "aria-label": text + ": " + name, ...extra });
+    const compile = d.tex ? btn(compilingPath === d.tex ? t("docs.compiling") : d.pdf ? t("docs.recompile") : t("docs.compile"), () => compileDoc(d), "compile", { "aria-disabled": compilingPath ? "true" : null }) : null;
+    const log = compileLogs[d.tex] ? btn(t("docs.show_log"), () => openLog(d), "log") : null;
+    const open = view || d.tex;
+    const face = [sheet(d), el("span", { text: name })];
+    return el("li", { class: "doc", title: d.path || d.name, "data-paths": [d.pdf, d.html, d.md, d.tex].filter(Boolean).join("|") },
+      open ? el("button", { type: "button", class: "face", "data-key": `doc-view-${d.kind}-${d.path || d.name}`, onclick: () => showPreview(open, d.modified, name, true) }, face)
+        : el("div", { class: "face" }, face),
+      el("div", { class: "date", text: fmtDay(d.modified) }),
+      d.tex && !d.pdf ? compile : null, log,
+      d.tex && d.pdf ? disclosure(`doc-${d.kind}-${d.name}`, t("common.more"), el("div", { class: "row-actions" }, compile,
+        btn(t("docs.view_source"), () => showPreview(d.tex, d.modified, name, true), "source"))) : null);
   };
-  for (const [title, kind] of [["docs.cvs", "cv"], ["docs.letters", "cover_letter"], ["docs.reports", "report"], ["docs.plans", "plan"]]) {
+  for (const [title, kind] of [["docs.cvs", "cv"], ["docs.letters", "cover_letter"], ["docs.reports", "report"], ["docs.plans", "plan"], ["docs.uploads", "upload"]]) {
     const items = data.docs.filter((d) => d.kind === kind);
     examples.push(...items.filter(isExample));
     const own = items.filter((d) => !isExample(d));
-    add(main, el("h3", { text: t(title) }), own.length ? el("ul", { class: "doc-list" }, own.map(item)) : el("p", { class: "muted", text: t("docs.none") }));
+    if (!own.length && ["report", "plan"].includes(kind)) continue;
+    add(main, el("section", { class: "section" }, el("h3", { text: t(title) }), own.length ? el("ul", { class: "doc-grid" }, own.map(item))
+      : el("p", { class: "muted", text: t(kind === "upload" ? "docs.uploads_none" : "docs.none") })));
   }
-  if (examples.length) add(main, el("details", {}, el("summary", { text: t("docs.examples") }), el("ul", { class: "doc-list" }, examples.map(item))));
+  if (examples.length) add(main, el("section", { class: "section" }, disclosure("doc-examples", t("docs.examples"), el("ul", { class: "doc-grid" }, examples.map(item)))));
   if (preview) {
     const d = data.docs.find((x) => [x.pdf, x.html, x.md, x.tex].includes(preview.path));
     if (d) showPreview(preview.path, d.modified, preview.title); else preview = null;
   }
-  root.replaceChildren(el("h2", { text: t("nav.documents") }), el("div", { class: "split" }, main, previewBox));
+  root.replaceChildren(el("div", { class: "page-head" }, el("h2", { tabindex: "-1", text: t("nav.documents") })), el("div", { class: "split docs-split" }, main, previewBox));
 }
 
 // ---------------------------------------------------------------- Profile
@@ -891,7 +1169,8 @@ let profileDirty = false;
 let profileRunEnded = null;  // called when a Claude task ends: it may have edited the open file
 function buildProfile() {
   const root = $("tab-profile");
-  const select = el("select", { id: "profile-select", "aria-label": t("profile.file") });
+  const list = el("div", { class: "file-list", role: "group", "aria-label": t("profile.file") });
+  const mark = (id) => { for (const b of list.children) b.setAttribute("aria-current", String(b.dataset.id === id)); };
   const editor = el("textarea", { id: "editor", spellcheck: "false", "aria-label": t("profile.content") });
   const flag = el("span", { class: "unsaved hidden", role: "status", text: t("profile.unsaved") });
   const left = el("p", { class: "notice hidden" });
@@ -915,11 +1194,10 @@ function buildProfile() {
       const r = await get(id);
       if (n !== seq || (id === current && editor.value !== before)) return;  // superseded, or the user typed meanwhile
       const scroll = id === current ? editor.scrollTop : 0;
-      editor.value = r.content; mtime = r.mtime || null; current = id; select.value = id;
+      editor.value = r.content; mtime = r.mtime || null; current = id; mark(id);
       editor.scrollTop = scroll;
       setDirty(false); countPlaceholders();
     } catch (e) {
-      if (n === seq && current) select.value = current;
       toast(errMsg(e), true);
     }
   }
@@ -949,25 +1227,24 @@ function buildProfile() {
     if (!profileDirty) { load(current); return; }
     try { if ((await get(current)).mtime !== mtime) toast(t("profile.changed_while_editing"), "warn"); } catch (e) { /* shown on save */ }
   };
-  select.addEventListener("change", async () => {
-    const wanted = select.value;
+  const pick = async (wanted) => {
+    if (wanted === current) return;
     if (profileDirty) {
-      select.value = current;
       if (!await askConfirm(t("profile.unsaved"), t("profile.discard"), t("profile.discard_ok"))) return;
       setDirty(false);
     }
     load(wanted);
-  });
+  };
   editor.addEventListener("input", () => { setDirty(true); countPlaceholders(); });
   editor.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (profileDirty) doSave(); } });
   window.addEventListener("beforeunload", (e) => { if (profileDirty) { e.preventDefault(); e.returnValue = ""; } });
 
-  add(root, el("h2", { text: t("nav.profile") }), el("p", { class: "muted", text: t("profile.intro") }), left,
-    el("div", { class: "editor-bar" }, select, save, flag), editor);
+  add(root, el("h2", { tabindex: "-1", text: t("nav.profile") }), el("p", { class: "muted", text: t("profile.intro") }),
+    el("div", { class: "profile-split" }, list, el("div", { class: "editor-side" }, left, el("div", { class: "editor-bar" }, save, flag), editor)));
   api("GET", "/api/profile-files").then((files) => {
     for (const f of files) {
       const name = f.id.split("/").pop();
-      select.append(el("option", { value: f.id, title: f.id, text: hasMessage("file." + name) ? t("file." + name) : name }));
+      list.append(button(hasMessage("file." + name) ? t("file." + name) : name, () => pick(f.id), "", { "data-id": f.id, title: f.id }));
     }
     if (files.length) load(files[0].id);
   }).catch((e) => toast(errMsg(e), true));
@@ -975,12 +1252,12 @@ function buildProfile() {
 
 // ---------------------------------------------------------------- Claude console
 const con = { sessionId: null, running: false, es: null, count: 0, runId: null, runStart: 0, transcript: [], finished: false,
-  retries: 0, replay: false, command: null, starting: false };
+  retries: 0, replay: false, command: null, starting: false, startedAt: 0 };
 const MAX_RETRIES = 20;
 const KEEP_EVENTS = 500;
 const MAX_LOG_NODES = 1500;
 let notifAsked = false;
-let titleTimer = null;
+let titleNews = null;  // "Claude has finished", kept in the title until the page is seen
 let logEl, statusPill, stopBtn, sendBtn, inputEl, permBody;
 let toolGroup = null;  // the open "technical details" block that consecutive tool lines join
 
@@ -1001,12 +1278,28 @@ function setStatus(kind) {
   statusPill.className = "pill " + cls;
   con.running = kind === "running";
   stopBtn.classList.toggle("hidden", !con.running);
-  $("nav-running").classList.toggle("hidden", !con.running);
+  renderWorking();
   updateSend();
+}
+// Always visible while Claude works, so any other tab can be used meanwhile.
+const workingText = () => known("working.", hasMessage("working." + con.command) ? con.command : "other");
+function renderWorking() {
+  const box = clear($("working"));
+  box.classList.toggle("hidden", !con.running);
+  if (!con.running) return;
+  const minutes = con.startedAt ? Math.floor((Date.now() - con.startedAt) / 60000) : 0;
+  add(box, el("div", {}, el("strong", { text: workingText() }), minutes ? el("span", { class: "muted", text: t("working.elapsed", { n: minutes }) }) : null),
+    el("div", { class: "row-actions" }, currentTab() === "claude" ? null : el("a", { class: "btn small", href: "#claude", "data-key": "working-view", text: t("working.view") }),
+      button(t("console.stop"), stopRun, "small danger", { "data-key": "working-stop" })));
+}
+setInterval(() => { if (con.running) keepFocus(renderWorking); }, 30000);
+async function stopRun() {
+  if (!con.runId) return;
+  try { await api("POST", `/api/run/${encodeURIComponent(con.runId)}/stop`); } catch (e) { toast(errMsg(e), true); }
 }
 function updateSend() { sendBtn.disabled = con.running || con.starting; }
 
-// "/apply https://..." -> "Apply to a job: https://..."
+// "/apply https://..." -> "Prepare CV and letter: https://..."
 function friendlyLabel(text) {
   const m = /^\/([a-z-]+)(?:\s+([\s\S]*))?$/.exec(text || "");
   if (!m || !hasMessage("cmd." + m[1])) return text || "";
@@ -1016,17 +1309,18 @@ function friendlyLabel(text) {
 function technicalLine(cls, text) {
   if (!toolGroup) {
     const summary = el("summary");
-    const box = el("details", { class: "tools" }, summary);
+    const box = el("details", { class: "tech" }, summary);
     toolGroup = { box, summary, n: 0 };
     logEl.append(box);
   }
   toolGroup.n += 1;
-  toolGroup.summary.textContent = t(toolGroup.n === 1 ? "console.step" : "console.steps", { n: toolGroup.n }) + " · " + String(text).slice(0, 90);
+  toolGroup.summary.textContent = t(toolGroup.n === 1 ? "console.step" : "console.steps", { n: toolGroup.n }) + ": " + String(text).slice(0, 90);
   toolGroup.box.append(el("div", { class: "line " + cls, text }));
 }
+const resultTab = (command) => ({ scrape: "jobs", rank: "jobs", evaluate: "jobs", interview: "applications", apply: "documents", "html-report": "documents", upskill: "documents",
+  outcome: "applications", letter: "applications", mail: "mail" }[command]);
 function nextButton(command) {
-  const target = { scrape: "jobs", rank: "jobs", apply: "documents", "html-report": "documents", upskill: "documents",
-    outcome: "applications", mail: "applications" }[command];
+  const target = resultTab(command);
   return target ? el("a", { class: "btn small", href: "#" + target, text: t("console.see_" + target) }) : null;
 }
 
@@ -1035,12 +1329,13 @@ function renderEvent(ev) {
   const intro = $("log-empty");
   if (intro) intro.remove();
   if (["tool", "tool_error", "stderr"].includes(ev.kind)) {
-    technicalLine(ev.kind === "tool" ? "" : ev.kind === "stderr" ? "stderr" : "err", ev.kind === "tool" ? `${ev.name} — ${ev.summary || ""}` : ev.text);
+    technicalLine(ev.kind === "tool" ? "" : ev.kind === "stderr" ? "stderr" : "err", ev.kind === "tool" ? `${ev.name}: ${ev.summary || ""}` : ev.text);
   } else {
     toolGroup = null;
     if (ev.kind === "user") {
       const m = /^\/([a-z-]+)/.exec(ev.text || "");
       con.command = m ? m[1] : null;
+      if (con.running) renderWorking();
       logEl.append(el("div", { class: "bubble user", text: friendlyLabel(ev.text) }));
     } else if (ev.kind === "info") {
       logEl.append(el("div", { class: "line " + (ev.error ? "err" : ""), text: ev.key ? t(ev.key, ev.vars) : ev.text }));
@@ -1058,9 +1353,11 @@ function renderEvent(ev) {
         parts.push(s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`);
       }
       if (typeof ev.cost_usd === "number") parts.push("≈ " + money(ev.cost_usd));
-      logEl.append(el("div", { class: "footer-done" }, parts.join(" · ") + " ", ev.is_error ? null : nextButton(con.command)));
+      logEl.append(el("div", { class: "footer-done" }, parts.map((x) => el("span", { text: x })), ev.is_error ? null : nextButton(con.command)));
       if (ev.denials && ev.denials.length) {
-        logEl.append(el("div", { class: "notice", text: t("console.denied", { tools: [...new Set(ev.denials)].join(", ") }) }));
+        const n = ev.denials.length;
+        logEl.append(el("details", { class: "tech" }, el("summary", { text: t(n === 1 ? "console.denied_one" : "console.denied", { n }) }),
+          el("p", { text: t("console.denied_why") }), (ev.denied || [...new Set(ev.denials)]).map((x) => el("div", { class: "line", text: x }))));
       }
     }
   }
@@ -1075,19 +1372,19 @@ function pushEvent(ev, persist) {
 }
 
 function notifyDone(ev) {
-  const title = (ev.is_error ? t("notify.error") : t("notify.done")) + " · Jobdeck";
-  if (document.hidden) {
-    clearInterval(titleTimer);
-    let on = true;
-    document.title = title;
-    titleTimer = setInterval(() => { on = !on; document.title = on ? title : baseTitle(); }, 1000);
+  const text = ev.is_error ? t("notify.error") : t("notify.done");
+  $("announce").textContent = text;
+  if (currentTab() !== "claude") {
+    const target = ev.is_error ? "claude" : resultTab(con.command) || "claude";
+    toast(text, ev.is_error ? "warn" : null, { text: t("working.see_result"), stay: true, onclick: () => goTo(target) });
   }
+  if (document.hidden) document.title = titleNews = text + " - Jobdeck";
   if ("Notification" in window && Notification.permission === "granted") {
-    try { new Notification(title); } catch (e) { /* not available */ }
+    try { new Notification(text, { body: "Jobdeck" }); } catch (e) { /* not available */ }
   }
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) { clearInterval(titleTimer); titleTimer = null; document.title = baseTitle(); }
+  if (!document.hidden) { titleNews = null; document.title = baseTitle(); }
 });
 
 function connectionLost() {
@@ -1102,6 +1399,8 @@ function connect(runId, since, opts) {
   if (since === 0) con.runStart = con.transcript.length;  // where this run's events begin, to replay without duplicates
   con.runId = runId; con.count = since; con.finished = false;
   con.replay = !!(opts && opts.replay);
+  const [startedId, startedAt] = String(store(sessionStorage, "ajs-run-start") || "").split("|");
+  con.startedAt = startedId === runId ? Number(startedAt) : 0;  // unknown after opening the page in another tab
   setStatus("running");
   const es = new EventSource(`/api/run/${encodeURIComponent(runId)}/events?since=${since}`);
   con.es = es;
@@ -1154,8 +1453,15 @@ async function startRun(command, args, opts) {
     const body = { command, args };
     if (opts && opts.sessionId) body.session_id = opts.sessionId;
     const r = await api("POST", "/api/run", body);
-    location.hash = "#claude";
+    if (command === "scrape") clearConsole();  // a search never needs the previous conversation; History keeps it
     con.retries = 0;
+    con.command = command; con.startedAt = Date.now();
+    store(sessionStorage, "ajs-run-start", r.run_id + "|" + con.startedAt);
+    // these need no answer from the user: stay where they are. The rest may ask something, so show the conversation
+    if (["scrape", "rank", "mail", "letter", "html-report"].includes(command) && currentTab() !== "claude") {
+      const text = t("working.free", { task: workingText() });
+      toast(text, null, { text: t("working.view"), onclick: () => goTo("claude") });
+    } else location.hash = "#claude";
     connect(r.run_id, 0);  // the prompt label arrives as the first event of the stream
     return true;
   } catch (e) {
@@ -1200,23 +1506,23 @@ function renderPermissions() {
   add(permBody, el("p", { text: t("perm.intro") }),
     el("p", { text: t("perm.budget", { amount: money(h.max_budget_usd) }) }),
     el("details", {}, el("summary", { text: t("perm.list") }), el("ul", {}, h.allowed_tools.map((x) => el("li", {}, el("code", { text: x }))))),
-    el("p", { class: "muted", text: t("perm.denied") }));
+    el("p", { class: "muted", text: t("perm.denied") }),
+    store(localStorage, "ajs-skip-confirm") === "1" ? button(t("claude.ask_again"), () => {
+      store(localStorage, "ajs-skip-confirm", "0"); renderPermissions(); toast(t("claude.ask_again_done"));
+    }) : null);
 }
 
 function emptyLog() { clear(logEl).append(el("p", { id: "log-empty", class: "muted", text: t("console.empty") })); toolGroup = null; }
 
+function clearConsole() { con.sessionId = null; con.transcript = []; con.runStart = 0; emptyLog(); saveConsoleNow(); }
+
 function buildClaude() {
   const root = $("tab-claude");
   statusPill = el("span", { class: "pill", role: "status", text: t("console.ready") });
-  stopBtn = button(t("console.stop"), async () => {
-    if (!con.runId) return;
-    stopBtn.disabled = true;
-    try { await api("POST", `/api/run/${encodeURIComponent(con.runId)}/stop`); } catch (e) { toast(errMsg(e), true); }
-    stopBtn.disabled = false;
-  }, "danger small hidden");
+  stopBtn = button(t("console.stop"), stopRun, "danger small hidden");
   const newBtn = button(t("console.new"), () => {
     if (con.running) { toast(t("console.wait"), "warn"); return; }
-    con.sessionId = null; con.transcript = []; con.runStart = 0; emptyLog(); saveConsoleNow(); setStatus("idle"); inputEl.focus();
+    clearConsole(); setStatus("idle"); inputEl.focus();
   });
   logEl = el("div", { id: "log", tabindex: "0", role: "region", "aria-label": t("console.log") });
   historyBody = el("div", {});
@@ -1230,9 +1536,8 @@ function buildClaude() {
     if (ok && inputEl.value === raw) inputEl.value = "";  // if it did not start, the message is still there
   }, "primary");
   inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendBtn.click(); });
-  add(root, el("h2", { text: t("nav.claude") }),
+  add(root, el("div", { class: "page-head" }, el("h2", { tabindex: "-1", text: t("nav.claude") }), statusPill, stopBtn, newBtn),
     el("div", { class: "console" },
-      el("div", { class: "console-head" }, statusPill, stopBtn, newBtn, el("span", { class: "muted", text: t("console.hint") })),
       logEl, el("div", { class: "composer" }, inputEl, sendBtn)),
     el("details", { class: "history" }, el("summary", { text: t("history.title") }), historyBody),
     el("details", { class: "history" }, el("summary", { text: t("perm.title") }), permBody));
@@ -1263,24 +1568,47 @@ function restoreTranscript(replayId) {
 }
 
 // ---------------------------------------------------------------- init
-function initLanguage() {
+function initSettings() {
   applyStaticTranslations();
-  const sel = $("lang-select");
-  sel.value = getLang();
-  sel.addEventListener("change", async () => {
-    const lang = sel.value;
-    if (profileDirty) {
-      sel.value = getLang();
-      if (!await askConfirm(t("profile.unsaved"), t("profile.discard"), t("profile.discard_ok"))) return;
-      profileDirty = false;
-    }
-    setLang(lang);
-    location.reload();  // simplest way to re-render every tab
-  });
+  const langs = $("lang-switch");
+  for (const [lang, name] of Object.entries(LANG_NAMES)) {
+    langs.append(button(name, async () => {
+      if (lang === getLang()) return;
+      if (profileDirty) {
+        if (!await askConfirm(t("profile.unsaved"), t("profile.discard"), t("profile.discard_ok"))) return;
+        profileDirty = false;
+      }
+      setLang(lang);
+      location.reload();  // simplest way to re-render every tab
+    }, "", { lang, "aria-pressed": String(lang === getLang()) }));
+  }
+  const themes = $("theme-switch");
+  const current = () => document.documentElement.dataset.theme || "system";
+  for (const theme of ["system", "light", "dark"]) {
+    themes.append(el("button", { type: "button", title: t("theme." + theme), "aria-label": t("theme." + theme), "aria-pressed": String(theme === current()), onclick: (e) => {
+      if (theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme;
+      store(localStorage, "ajs-theme", theme);
+      for (const b of themes.children) b.setAttribute("aria-pressed", String(b === e.currentTarget));
+    } }, svg(theme)));
+  }
 }
 
+// Tell the server which tabs are open: started from ui/start.bat, it ends when the last one is closed.
+const tabId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+function reportTab(open) {
+  fetch("/api/tab", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json", "X-AJS": "1" },
+    body: JSON.stringify({ id: tabId, open, visible: !document.hidden }) }).catch(() => { /* the server is gone: the next action says so */ });
+}
+reportTab(true);
+setInterval(() => reportTab(true), 20000);
+window.addEventListener("pageshow", (e) => { if (e.persisted) reportTab(true); });
+window.addEventListener("pagehide", () => reportTab(false));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) reportTab(true); });
+// One tab per browser (whoever has the lock) holds a connection, which drops even if the browser is closed at once.
+if (navigator.locks) navigator.locks.request("jobdeck-alive", () => { new EventSource("/api/alive"); return new Promise(() => {}); });
+
 $("skip-link").addEventListener("click", (e) => { e.preventDefault(); $("main-content").focus(); });
-initLanguage();
+initSettings();
 buildProfile();
 buildClaude();
 showTab();

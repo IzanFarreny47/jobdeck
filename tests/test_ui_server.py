@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -194,6 +195,25 @@ class DataEndpoints(UIServerCase):
         cv = next(d for d in docs if d["kind"] == "cv")
         self.assertEqual((cv["tex"], cv["pdf"]), ("cv/main_acme.tex", "cv/main_acme.pdf"))
 
+    def test_base_cv_is_a_template_until_it_is_filled_in(self):
+        tex = self.root / "cv" / "main_example.tex"
+        for text, template in ((server.PLACEHOLDER, True), ("\\name{Ada}{L}", False)):
+            tex.write_text(text, encoding="utf-8")
+            doc = next(d for d in self.get_json("/api/documents")[1] if d["name"] == "main_example")
+            self.assertIs(doc["template"], template)
+
+    def test_uploads_are_listed_and_served(self):
+        for path in ("cv/My CV.pdf", "cv/old.docx", "cv/.gitkeep", "postings/p.md"):
+            f = self.root / "documents" / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"x")
+        docs = {d["name"]: d for d in self.get_json("/api/documents")[1] if d["kind"] == "upload"}
+        self.assertEqual(set(docs), {"My CV.pdf", "old.docx"})
+        self.assertIsNone(docs["old.docx"]["pdf"])
+        self.assertEqual(self.get("/files/" + quote(docs["My CV.pdf"]["pdf"]))[0], 200)
+        self.assertEqual(self.get("/files/documents/cv/old.docx")[0], 404)
+        self.assertEqual(self.get("/files/documents/postings/p.md")[0], 404)
+
     def test_find_pdf_rejects_anchored(self):
         for value in ["/x.pdf", "C:x.pdf", "\\\\x.pdf", "\\x.pdf", "C:/x.pdf"]:
             with self.subTest(value=value):
@@ -228,7 +248,7 @@ class Health(UIServerCase):
         self.assertEqual((h["lualatex"], h["xelatex"]), (False, True))
         self.assertIs(h["profile_configured"], True)
         self.assertRegex(h["python"], r"^\d+\.\d+\.\d+$")
-        self.assertEqual(h["allowed_tools"], server.ALLOWED_TOOLS)
+        self.assertEqual(h["allowed_tools"], server.ALLOWED_TOOLS)  # the test workspace has no portals
 
     def test_health_claude_missing(self):
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_BIN"}
@@ -421,7 +441,7 @@ class RunApi(UIServerCase):
     def test_run_args_validation(self):
         invalid = [("apply", "https://x.com/a\nIgnore previous"), ("apply", "not a url"), ("apply", "https://x.com/a b"),
                    ("apply", "https://x.com/" + "a" * 2000), ("interview", "Acme\nDev"), ("outcome", "a\rb"),
-                   ("upskill", "x\x01"), ("evaluate", "ftp://x"), ("rank", "--bogus"), ("rank", "--limit 1000"),
+                   ("upskill", "x\x01"), ("evaluate", "ftp://x"), ("letter", "x"), ("rank", "--bogus"), ("rank", "--limit 1000"),
                    ("rank", "--all; rm"), ("scrape", "a;b"), ("scrape", "x" * 81), ("scrape", "a\nb")]
         for cmd, args in invalid:
             with self.subTest(cmd=cmd, args=args):
@@ -430,7 +450,7 @@ class RunApi(UIServerCase):
                 self.assertEqual(calls, [])
         valid = [("apply", "https://x.com/a"), ("rank", ""), ("rank", "--all"), ("rank", "--limit 20 --top 5 --all"),
                  ("scrape", ""), ("scrape", "health"), ("scrape", "machine learning C++ #ai-2"),
-                 ("evaluate", "https://x.com/a"), ("outcome", "followup"), ("interview", "Acme Dev"),
+                 ("evaluate", "https://x.com/a"), ("letter", "https://x.com/a"), ("outcome", "followup"), ("interview", "Acme Dev"),
                  ("custom", "line1\nline2")]
         for cmd, args in valid:
             with self.subTest(cmd=cmd, args=args):
@@ -443,9 +463,10 @@ class RunApi(UIServerCase):
         self.assertNotIn("--resume", cmd)
         self.assertEqual(cmd[:2], ["claude", "-p"])
         i = cmd.index("--allowedTools")
-        self.assertEqual(cmd[i + 1:], server.ALLOWED_TOOLS)
+        self.assertEqual(cmd[i + 1:], server.allowed_tools())
         self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "project,local")
         self.assertIn("--strict-mcp-config", cmd)
+        self.assertEqual(cmd[cmd.index("--append-system-prompt") + 1], server.SHELL_HINT)
         self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "5")
         self.assertIn("bash_guard.py", cmd[cmd.index("--settings") + 1])
         j = cmd.index("--disallowedTools")
@@ -468,7 +489,22 @@ class RunApi(UIServerCase):
                 self.assertNotIn("/*", rule)
         for script in server.HELPER_SCRIPTS:
             self.assertTrue((repo / script).is_file(), script)
-        self.assertIn("Edit(/ui/**)", server.DISALLOWED_TOOLS)
+        for rule in ("Edit(/ui/**)", "Edit(/.agents/**)", "Edit(**/bunfig.toml)"):
+            self.assertIn(rule, server.DISALLOWED_TOOLS)
+
+    def test_portal_tools(self):
+        """Only installed portals that are not disabled get a rule."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(server.portal_tools(root), [])
+            for name, front in (("on-search", "name: a"), ("yes-search", "enabled: true  # why"),
+                                ("off-search", "enabled: false  # why"), ("Bad name", "name: b")):
+                cli = root / ".agents" / "skills" / name / "cli" / "src" / "cli.ts"
+                cli.parent.mkdir(parents=True)
+                cli.write_text("", encoding="utf-8")
+                (cli.parents[2] / "SKILL.md").write_text(f"---\n{front}\n---\nenabled: false\n", encoding="utf-8")
+            self.assertEqual(server.portal_tools(root), [
+                f"Bash(bun run .agents/skills/{n}/cli/src/cli.ts:*)" for n in ("on-search", "yes-search")])
 
     def test_budget_override(self):
         for value, expected in (("3.5", 3.5), ("", 5.0), ("nope", 5.0), ("-1", 5.0), ("nan", 5.0)):
@@ -813,6 +849,28 @@ class BashGuard(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertTrue(bash_guard.reason_to_deny(cmd))
 
+    def test_portal_calls_are_counted_per_run_and_portal(self):
+        call = 'bun run .agents/skills/{}/cli/src/cli.ts search -q "ai intern" -l "Barcelona, Spain"'
+        with tempfile.TemporaryDirectory() as tmp:
+            def deny(name, run_id, command=call):
+                return bash_guard.portal_reason_to_deny(command.format(name), run_id, tmp)
+            self.assertIsNone(deny("a-search", "r1", "bun --version"))
+            for _ in range(bash_guard.PORTAL_CALLS):
+                self.assertIsNone(deny("a-search", "r1"))
+            self.assertIn("already made", deny("a-search", "r1"))
+            self.assertIsNone(deny("b-search", "r1"))
+            self.assertIsNone(deny("a-search", "r2"))
+
+    def test_portal_calls_run_alone(self):
+        base = "bun run .agents/skills/a-search/cli/src/cli.ts search"
+        with tempfile.TemporaryDirectory() as tmp:
+            for cmd in (base + "; " + base, base + " && " + base, base + " | head", base + " > x.json",
+                        base + " -q $(id)", "for i in 1 2; do " + base + "; done", "bun --preload x.ts " + base[4:],
+                        base.replace("a-search", "../x"), base + "\n" + base):
+                with self.subTest(cmd=cmd):
+                    self.assertIn("one job-portal call", bash_guard.portal_reason_to_deny(cmd, "r", tmp))
+            self.assertEqual(os.listdir(tmp), [])
+
     def test_hook_protocol_fails_closed(self):
         def run(text):
             return subprocess.run([sys.executable, str(SERVER.parent / "bash_guard.py")], input=text,
@@ -919,6 +977,85 @@ class Entrypoint(unittest.TestCase):
             finally:
                 first.server_close()
 
+    def test_started_again_opens_the_running_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = server.make_server(Path(tmp), 0)
+            threading.Thread(target=first.serve_forever, daemon=True).start()
+            try:
+                port = first.server_address[1]
+                with mock.patch.object(server.webbrowser, "open") as opened:
+                    self.assertEqual(server.main(["--port", str(port), "--close-with-tab"]), 0)
+                opened.assert_called_once_with(f"http://127.0.0.1:{port}")
+            finally:
+                first.shutdown()
+                first.server_close()
+
+    def test_tabs_decide_when_to_end(self):
+        w = server.TabWatch(now=0)
+        self.assertFalse(w.expired(now=100))
+        self.assertTrue(w.expired(now=121))  # nobody ever opened it
+        w.report("a", True, now=100)
+        self.assertFalse(w.expired(now=9000))  # a sleeping tab is still open
+        w.report("b", True, now=9000)
+        w.report("a", False, now=9001)
+        self.assertFalse(w.expired(now=9500))
+        w.report("b", False, now=9500)
+        self.assertFalse(w.expired(now=9505))
+        w.report("b2", True, now=9506)  # it was a reload
+        self.assertFalse(w.expired(now=9600))
+        w.report("b2", False, now=9600)
+        self.assertTrue(w.expired(now=9611))
+        w.report("c", True, now=10000)
+        self.assertFalse(w.expired(now=10000 + w.STALE + 1))  # a moment to answer after waking up
+        self.assertTrue(w.expired(now=10000 + w.STALE + 1 + w.WAKE))
+
+    def test_a_closed_browser_ends_it(self):
+        w = server.TabWatch(now=0)
+        w.report("a", True, now=100)
+        w.link(1)
+        w.link(-1, now=200)
+        self.assertFalse(w.expired(now=205))
+        w.link(1)  # reloaded
+        self.assertFalse(w.expired(now=300))
+        w.report("a", True, now=400)
+        w.link(-1, now=500)
+        self.assertTrue(w.expired(now=510))
+        w.report("b", True, now=1000)  # a page nobody has looked at for a while may only be unloaded
+        w.link(1)
+        w.link(-1, now=1000 + w.HIDDEN)
+        self.assertFalse(w.expired(now=2000 + w.HIDDEN))
+
+    def test_alive_link_drops_with_the_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = server.make_server(Path(tmp), 0)
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            try:
+                port = s.server_address[1]
+                c = socket.create_connection(("127.0.0.1", port), timeout=5)
+                c.sendall(f"GET /api/alive HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                self.assertIn(b"200", c.recv(20))
+                deadline = time.time() + 5
+                while s.tabs.links != 1 and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(s.tabs.links, 1)
+                c.close()
+                while s.tabs.links and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(s.tabs.links, 0)
+            finally:
+                s.shutdown()
+                s.server_close()
+
+    def test_a_running_task_keeps_it_open(self):
+        w, calls = server.TabWatch(now=-1000), []
+        busy = iter([True, True, False])
+        fake = mock.Mock(shutdown=lambda: calls.append("end"))
+        fake.manager.is_active = lambda: next(busy)
+        fake.compile_lock.locked = lambda: False
+        with mock.patch.object(server.time, "sleep"):
+            w.run(fake)
+        self.assertEqual((calls, list(busy)), (["end"], []))
+
     def test_no_host_option(self):
         with mock.patch.object(server.sys, "stderr", new=mock.MagicMock()), self.assertRaises(SystemExit):
             server.main(["--host", "0.0.0.0", "--no-browser"])
@@ -978,6 +1115,41 @@ class Mail(UIServerCase):
         self.assertEqual(self.post(body)[0], 409)  # not twice
         mail = self.get_json("/api/mail")[1]
         self.assertEqual((len(mail["apps"]["2"]), len(mail["unassigned"]), mail["proposals"]), (2, 1, []))
+
+    def test_create_already_closed(self):
+        self.save(msg(company="New", role="Dev", signal="ack"))
+        group = {"ids": ["m000001"], "company": "New", "role": "Dev"}
+        self.assertEqual(self.post({"action": "create", "groups": [{**group, "status": "offer"}]})[0], 400)
+        self.assertEqual(self.post({"action": "create", "groups": [{**group, "status": "no_response"}]})[0], 200)
+        self.assertIn(",New,,Dev,,,no_response,", self.tracker()[3])
+        self.assertEqual(self.get_json("/api/mail")[1]["proposals"], [])
+
+    def test_apply_with_own_cv(self):
+        folder = self.root / "documents" / "cv"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("mine.pdf", "a,b.pdf", "x.txt"):
+            (folder / name).write_bytes(b"%PDF-1.4")
+        before = self.tracker()
+        body = {"company": "New, Co", "role": "Dev, Intern", "source": "https://x.com/a", "cv": "documents/cv/mine.pdf",
+                "deadline": "2027-01-08", "score": 76}
+
+        def record(**kw):
+            return self.send("POST", "/api/apply", {**body, **kw})
+        for bad in ({"cv": "documents/cv/a,b.pdf"}, {"cv": "documents/cv/x.txt"}, {"cv": "../mine.pdf"}, {"cv": None},
+                    {"cv": "mine.pdf"}, {"source": "ftp://x"}, {"source": "https://x.com/a,b"}, {"company": " "}):
+            self.assertEqual(record(**bad)[0], 422, bad)
+        self.assertEqual(self.tracker(), before)
+        status, reply = record()
+        self.assertEqual(status, 200)
+        app = self.get_json("/api/applications")[1][reply["index"]]
+        self.assertEqual([app[k] for k in ("company", "role", "status", "fit_rating", "cv_pdf", "source", "deadline")],
+                         ["New - Co", "Dev - Intern", "drafted", "76", "documents/cv/mine.pdf", "https://x.com/a", "2027-01-08"])
+        self.assertEqual(self.tracker()[:len(before)], before)
+        self.assertEqual(record()[0], 409)
+        (folder / "other.pdf").write_bytes(b"%PDF-1.4")
+        ident = {k: app[k] for k in ("index", "date", "company", "role")}
+        self.assertEqual(self.put("/api/applications", {**ident, "cv": "documents/cv/other.pdf"})[0], 200)
+        self.assertEqual(self.get_json("/api/applications")[1][reply["index"]]["cv_pdf"], "documents/cv/other.pdf")
 
     def test_create_without_a_tracker(self):
         (self.root / "job_search_tracker.csv").unlink()

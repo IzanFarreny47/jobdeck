@@ -78,6 +78,7 @@ For each **enabled** portal skill:
 3. Scope to the last 14 days using the portal's supported recency **filter** flag (`--jobage`, `--since <YYYY-MM-DD>`, etc. — as documented per portal). A portal with **no recency flag** still gets scoped: every portal's search output carries a `date` field, so filter client-side — drop results whose `date` is older than 14 days after the call returns, and never invent a flag the portal's SKILL.md does not document (the CLIs reject unknown flags). `--order PublicationDate` is a sort, and a sort is not a filter — pairing it with a `--limit` is a defensible approximation on a portal that offers nothing better, but apply the client-side date filter on top all the same.
 4. Cap results to ~20 per call using the portal's limit flag.
 5. Use `--format json` for machine-readable output.
+6. Budget the calls. From the web UI, `ui/bash_guard.py` allows 8 calls per portal in each run, searches and `detail` together; elsewhere, follow any limit the portal's SKILL.md states. With 8 calls, spend about 5 on the most distinct terms and keep 3 for `detail` on the best matches. Run each call as its own plain command (no pipes, loops, variables or redirects). When the limit is reached or the portal rate-limits, do not retry: continue with the results you have.
 
 Run all portal CLI calls in parallel where possible using the Agent tool. Collect all `results` arrays — across terms as well as portals — into a single pool for Step 2, keeping each result tagged with its source portal skill (for Step 2 `detail` lookups). A posting that several terms return appears once per term, and Step 2 only skips URLs already in `job_scraper/seen_jobs.json`, so deduplicate the pool by URL before Step 2.
 
@@ -92,6 +93,8 @@ Use `WebSearch` for:
 - When bun is unavailable (Step 1a failed)
 
 Use the site-specific query strings from `search-queries.md` directly as WebSearch queries for these portals.
+
+If `WebSearch` takes a `mode`, use `standard`. Use `extended`, which costs several times more, only to repeat a query whose `standard` results were empty, off-target or clearly outdated.
 
 Tag each fallback result as WebSearch-sourced, keeping the portal tag when the fallback stands in for an installed portal whose CLI failed. Step 4 persists this as the entry's `source`, and Step 5 reports which portals ran on the fallback this run.
 
@@ -126,6 +129,8 @@ proof the posting is open; deadlines and dead URLs remain `/rank`'s job.
 fields manually. If it returns HTTP 403, retry with browser headers via `python3 tools/fetch_page.py` per
 `.claude/skills/job-application-assistant/09-web-research.md` before giving up — most
 bank and corporate sites reject WebFetch's user agent while serving browsers normally.
+
+**Use the approved tools as they are.** Fetch each page with its own plain `fetch_page.py` command, several in parallel, and read local files with Read or Grep. Do not write batch scripts, shell loops or inline `python -c` code: runs that cannot ask for approval deny them, and the attempt is wasted.
 
 **Store a URL that actually resolves to the posting.** A listing-page URL with a
 `#fragment` appended (`.../jobs/ciso/#ikerian`) is not a posting: it fetches fine and
@@ -183,7 +188,7 @@ It prints one line: the canonical key for that posting. The key must be a pure f
       "employment_type": "full_time" | "part_time" | "contract" | "freelance" | null,
       "fit": "high/medium/low",
       "status": "new/skipped/ranked/expired/unreachable",
-      "portal": "<source portal skill, its folder name under .agents/skills/>",
+      "portal": "<source portal skill, its folder name under .agents/skills/; \"websearch\" when no portal is involved>",
       "source": "cli/websearch"
     }
   }

@@ -82,6 +82,8 @@ cover_letters/Cover_*.*
 !cover_letters/cover_example.tex
 
 # documents/ subfolder contents are personal — only README and folder structure are tracked
+# Loose files directly in documents/ too (README.md is already tracked, so it stays).
+documents/*.*
 documents/cv/**
 documents/linkedin/**
 documents/diplomas/**
