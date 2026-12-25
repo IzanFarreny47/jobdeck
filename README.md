@@ -22,10 +22,6 @@ python3 ui/server.py   # Windows: double-click ui/start.bat
 - **Applications and Mail:** one column per stage, and a Gmail check that proposes status changes for you to accept.
 - **Documents, Profile and Claude:** preview your files, edit your profile, and follow each task live with its estimated cost.
 
-<p align="center">
-  <img src="assets/readme/jobdeck-apply.png" alt="The Apply dialog of Jobdeck with fictional data: a choice of CV and an optional cover letter written by Claude." width="100%">
-</p>
-
 It launches the workflow commands and shows the files they write. It uses only the Python standard library, listens on `127.0.0.1` only, and comes in English and Spanish, with light and dark themes.
 
 It needs Python 3.10+ and the Claude Code CLI; compiling PDFs from it needs the TeX setup from [SETUP.md](SETUP.md). Each run counts against your Claude plan's usage limits (or your API credits). Details, the permission list, and the security model are in [ui/README.md](ui/README.md).
